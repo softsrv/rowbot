@@ -1,8 +1,10 @@
 package http_test
 
 import (
+	"bytes"
 	"context"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -197,5 +199,38 @@ func TestPublicInformationalPagesArePublic(t *testing.T) {
 		if rr.Code != http.StatusOK {
 			t.Errorf("%s: got %d, want 200", path, rr.Code)
 		}
+	}
+}
+
+// TestConcept2WebhookWithoutRowingService guards the router passing a nil
+// *app.RowingService to the webhook handler as a typed nil: the handler's
+// "no rowing service configured" branch would be skipped and the delivery
+// would panic on the nil receiver instead. Not parallel: it swaps the
+// process-global default logger.
+func TestConcept2WebhookWithoutRowingService(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	router := httpapp.NewRouter(context.Background(), httpapp.RouterConfig{
+		Renderer:  newRouterTestRenderer(t),
+		JWTSecret: routerTestJWTSecret,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/concept2",
+		strings.NewReader(`{"type":"result-added","result":{"id":3,"user_id":1}}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("got %d, want 200", rr.Code)
+	}
+	if !strings.Contains(logs.String(), "no rowing service configured") {
+		t.Errorf("want a no-rowing-service log, got:\n%s", logs.String())
+	}
+	if strings.Contains(logs.String(), "panic") {
+		t.Errorf("handler panicked on a nil service:\n%s", logs.String())
 	}
 }

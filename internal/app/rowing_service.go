@@ -133,6 +133,12 @@ func (s *RowingService) ProcessResult(ctx context.Context, concept2UserID int64,
 	if err != nil {
 		return fmt.Errorf("concept2 result: fetch result: %w", err)
 	}
+	slog.Info("concept2 result: fetched",
+		"concept2_user_id", concept2UserID,
+		"result_id", resultID,
+		"result_type", result.Type,
+		"workout_type", result.WorkoutType,
+	)
 
 	// 6. Find Discord registrations for this user.
 	registrations, err := s.q.ListDiscordRegistrationsByUser(ctx, pgtype.UUID{
@@ -146,6 +152,7 @@ func (s *RowingService) ProcessResult(ctx context.Context, concept2UserID int64,
 		slog.Info("concept2 result: user has no discord registrations, discarding",
 			"user_id", identity.UserID,
 			"result_id", resultID,
+			"result_type", result.Type,
 		)
 		return nil
 	}
@@ -169,13 +176,15 @@ func (s *RowingService) ProcessResult(ctx context.Context, concept2UserID int64,
 		settings, settingsErr := s.q.GetGuildSettings(ctx, reg.GuildID)
 		if settingsErr != nil {
 			if errors.Is(settingsErr, pgx.ErrNoRows) {
-				slog.Debug("concept2 result: no guild settings configured, skipping guild",
+				slog.Info("concept2 result: no guild settings configured, skipping guild",
 					"guild_id", reg.GuildID,
+					"result_id", resultID,
 				)
 				continue
 			}
-			slog.Error("concept2 result: get guild settings failed",
+			slog.Error("concept2 result: get guild settings failed, skipping guild",
 				"guild_id", reg.GuildID,
+				"result_id", resultID,
 				"error", settingsErr,
 			)
 			continue
@@ -201,6 +210,7 @@ func (s *RowingService) ProcessResult(ctx context.Context, concept2UserID int64,
 		slog.Info("concept2 result: no guilds with a configured report channel, discarding",
 			"user_id", identity.UserID,
 			"result_id", resultID,
+			"result_type", result.Type,
 		)
 		return nil
 	}
@@ -209,7 +219,7 @@ func (s *RowingService) ProcessResult(ctx context.Context, concept2UserID int64,
 	// which channel it ends up in.
 	pngBytes, err := render.RenderResultPNG(result)
 	if err != nil {
-		return fmt.Errorf("render result image: %w", err)
+		return fmt.Errorf("concept2 result: render result image (type %q, workout type %q): %w", result.Type, result.WorkoutType, err)
 	}
 
 	// 9. Send to every target channel concurrently.
