@@ -3,9 +3,11 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -51,6 +53,31 @@ func eventResultID(payload concept2.Concept2Payload) int64 {
 		return payload.Result.ID
 	}
 	return payload.ResultID
+}
+
+// eventResultType returns the activity type ("rower", "skierg", "bike", …)
+// from the nested result object, or "" when the event has none (e.g.
+// result-deleted). It's what tells two "result-added" deliveries apart in
+// logs when one kind of activity is posted and another silently isn't.
+func eventResultType(payload concept2.Concept2Payload) string {
+	if payload.Result != nil {
+		return payload.Result.Type
+	}
+	return ""
+}
+
+// processResult calls svc.ProcessResult, converting a panic anywhere in the
+// pipeline (fetch, render, Discord send) into a returned error. Without this,
+// net/http would recover the panic itself and log it in an unstructured line
+// with no result ID — leaving no production log that explains which delivery
+// was dropped or why.
+func processResult(ctx context.Context, svc rowingServicer, concept2UserID, resultID int64) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v\n%s", p, debug.Stack())
+		}
+	}()
+	return svc.ProcessResult(ctx, concept2UserID, resultID)
 }
 
 // Concept2 handles POST /webhooks/concept2.
@@ -131,6 +158,7 @@ func (h *WebhookHandler) Concept2(w http.ResponseWriter, r *http.Request) {
 	if payload.Type != "result-added" {
 		slog.Info("concept2 webhook: ignoring event type",
 			"event_type", payload.Type,
+			"result_type", eventResultType(payload),
 			"result_id", eventResultID(payload),
 		)
 		w.WriteHeader(http.StatusOK)
@@ -158,6 +186,7 @@ func (h *WebhookHandler) Concept2(w http.ResponseWriter, r *http.Request) {
 	// post-response background work to actually run.
 	slog.Info("concept2 webhook received",
 		"event_type", payload.Type,
+		"result_type", payload.Result.Type,
 		"concept2_user_id", concept2UserID,
 		"result_id", resultID,
 	)
@@ -183,8 +212,9 @@ func (h *WebhookHandler) Concept2(w http.ResponseWriter, r *http.Request) {
 			"concept2_user_id", concept2UserID,
 			"result_id", resultID,
 		)
-		if err := h.svc.ProcessResult(ctx, concept2UserID, resultID); err != nil {
+		if err := processResult(ctx, h.svc, concept2UserID, resultID); err != nil {
 			slog.Error("concept2 webhook: process result failed",
+				"concept2_user_id", concept2UserID,
 				"result_id", resultID,
 				"error", err,
 			)

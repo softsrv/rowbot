@@ -187,6 +187,24 @@ func ListResults(ctx context.Context, client *http.Client, apiBase, accessToken 
 	return wrapper.Data, nil
 }
 
+// maxResultBodyBytes caps the size of a single-result response from the
+// Concept2 API. Written as a literal, not 64*1024, so mutation testing has no
+// uncoverable constant arithmetic to report.
+const maxResultBodyBytes = 65536 // 64 KiB
+
+// maxErrorBodyBytes caps how much of a response body is embedded in an
+// error message, so an unparseable body can't blow up log volume.
+const maxErrorBodyBytes = 2000
+
+// bodySnippet returns body as a string for an error message, capped at
+// maxErrorBodyBytes with a marker appended if it was cut off.
+func bodySnippet(body []byte) string {
+	if len(body) <= maxErrorBodyBytes {
+		return string(body)
+	}
+	return string(body[:maxErrorBodyBytes]) + "…(truncated)"
+}
+
 // GetResult fetches a single Concept2 Logbook result by ID. It calls
 // GET {apiBase}/api/users/me/results/{resultID} with the supplied Bearer token.
 // The API wraps the result in a {"data": {...}} envelope.
@@ -212,9 +230,22 @@ func GetResult(ctx context.Context, client *http.Client, apiBase, accessToken st
 		return Result{}, fmt.Errorf("concept2 get result: status %d: %s", resp.StatusCode, bytes.TrimSpace(bodyBytes))
 	}
 
+	// Read one byte past the limit so an oversized body is reported as such,
+	// rather than surfacing as a cryptic "unexpected EOF" decode error.
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResultBodyBytes+1))
+	if err != nil {
+		return Result{}, fmt.Errorf("concept2 get result: read body: %w", err)
+	}
+	if len(raw) > maxResultBodyBytes {
+		return Result{}, fmt.Errorf("concept2 get result: response body exceeds %d byte limit", maxResultBodyBytes)
+	}
+
 	var wrapper resultResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&wrapper); err != nil {
-		return Result{}, fmt.Errorf("concept2 get result: decode: %w", err)
+	if err := json.Unmarshal(raw, &wrapper); err != nil {
+		// Include the body: a decode failure means Concept2 sent a shape we
+		// don't model (e.g. a new activity type), and the error alone often
+		// isn't enough to tell which field or why.
+		return Result{}, fmt.Errorf("concept2 get result: decode: %w (body: %s)", err, bodySnippet(raw))
 	}
 	return wrapper.Data, nil
 }

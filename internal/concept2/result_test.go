@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -229,5 +230,80 @@ func TestSplitWatts(t *testing.T) {
 				t.Errorf("Watts() = %f, want %f", got, tt.want)
 			}
 		})
+	}
+}
+
+func serveBody(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// padTo pads a JSON body with trailing whitespace (still valid JSON) to
+// exactly n bytes.
+func padTo(t *testing.T, body string, n int) string {
+	t.Helper()
+	if len(body) > n {
+		t.Fatalf("body already %d bytes, longer than %d", len(body), n)
+	}
+	return body + strings.Repeat(" ", n-len(body))
+}
+
+func TestGetResult_BodyAtLimitDecodes(t *testing.T) {
+	t.Parallel()
+	srv := serveBody(t, padTo(t, `{"data":{"id":42}}`, maxResultBodyBytes))
+
+	result, err := GetResult(context.Background(), srv.Client(), srv.URL, "fake-token", 42)
+	if err != nil {
+		t.Fatalf("GetResult: %v", err)
+	}
+	if result.ID != 42 {
+		t.Errorf("ID = %d, want 42", result.ID)
+	}
+}
+
+// An oversized response must say so, not surface as "unexpected EOF".
+func TestGetResult_BodyOverLimitNamesTheLimit(t *testing.T) {
+	t.Parallel()
+	srv := serveBody(t, padTo(t, `{"data":{"id":42}}`, maxResultBodyBytes+1))
+
+	_, err := GetResult(context.Background(), srv.Client(), srv.URL, "fake-token", 42)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 65536 byte limit") {
+		t.Fatalf("err = %v, want a body-size-limit error", err)
+	}
+}
+
+// A decode failure must carry the body, so production logs show what shape
+// Concept2 actually sent.
+func TestGetResult_DecodeErrorIncludesBody(t *testing.T) {
+	t.Parallel()
+	body := `{"data":{"id":42,"type":"strength","stroke_rate":12.5}}`
+	srv := serveBody(t, body)
+
+	_, err := GetResult(context.Background(), srv.Client(), srv.URL, "fake-token", 42)
+	if err == nil {
+		t.Fatal("expected a decode error")
+	}
+	if !strings.Contains(err.Error(), "stroke_rate") || !strings.Contains(err.Error(), body) {
+		t.Errorf("err = %v, want the failing field and the body", err)
+	}
+	if strings.Contains(err.Error(), "truncated") {
+		t.Errorf("err = %v, short body should not be marked truncated", err)
+	}
+}
+
+func TestBodySnippet(t *testing.T) {
+	t.Parallel()
+	atLimit := strings.Repeat("a", maxErrorBodyBytes)
+	if got := bodySnippet([]byte(atLimit)); got != atLimit {
+		t.Errorf("body at limit was altered: len %d", len(got))
+	}
+	over := atLimit + "b"
+	if got, want := bodySnippet([]byte(over)), atLimit+"…(truncated)"; got != want {
+		t.Errorf("bodySnippet(over) = %q…, want truncated at %d bytes", got[:20], maxErrorBodyBytes)
 	}
 }

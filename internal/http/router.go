@@ -98,7 +98,13 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	// ── Concept2 webhook (public — trust is structural, not cryptographic; ────
 	// Concept2 does not sign deliveries, so the handler only validates payload
 	// shape and re-fetches real data via our own OAuth token; see webhooks.go)
-	webhookH := handlers.NewWebhookHandler(cfg.RowingSvc)
+	// A nil *RowingService must reach the handler as an untyped nil: stored
+	// in its interface field it would compare != nil, skipping the handler's
+	// "no rowing service configured" log and panicking on the first delivery.
+	webhookH := handlers.NewWebhookHandler(nil)
+	if cfg.RowingSvc != nil {
+		webhookH = handlers.NewWebhookHandler(cfg.RowingSvc)
+	}
 	mux.Handle("POST /webhooks/concept2", http.HandlerFunc(webhookH.Concept2))
 
 	// ── Public routes ─────────────────────────────────────────────────────────
