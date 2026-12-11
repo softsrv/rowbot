@@ -108,7 +108,7 @@ build:
 test:
 	go test ./...
 	# Go's ./... skips testdata; run these offline installer fixtures explicitly.
-	go test -count=1 ./scripts/testdata/daisyui ./scripts/testdata/tailwind
+	go test -count=1 ./scripts/testdata/daisyui ./scripts/testdata/tailwind ./scripts/testdata/vulncheck
 
 # Guard first (refuses anything but a *_test TEST_DATABASE_URL), then
 # migrations to the latest version, then the integration-tagged tests.
