@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+# Both setup-go steps use the exact toolchain directive in go.mod.
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   check:
     runs-on: ubuntu-latest
