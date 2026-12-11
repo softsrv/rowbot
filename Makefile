@@ -14,6 +14,9 @@ MUTATION_EXCLUDE      := -E '^internal/db/' -E '^cmd/'
 AIR_VERSION := v1.63.0
 AIR := go run github.com/air-verse/air@$(AIR_VERSION)
 GOLANGCI_LINT_VERSION := v2.15.0
+# This Staticcheck build supports Go 1.27 export data.
+STATICCHECK_VERSION := v0.7.0-0.dev.0.20261009230814-452d5bb86b45
+GOVULNCHECK_VERSION := v1.7.0
 SQLC_VERSION := v1.31.1
 MIGRATE_VERSION := v4.20.1
 MIGRATE := go run -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@$(MIGRATE_VERSION)
@@ -185,9 +188,7 @@ lint:
 # Fast local sanity check: fails on the first problem found rather than
 # collecting everything, so fix-and-rerun is quick. gofmt runs in check-only
 # mode (-l lists, never rewrites) — use `make fmt` to actually fix formatting.
-# staticcheck and govulncheck aren't part of the Go toolchain — install once:
-#   go install honnef.co/go/tools/cmd/staticcheck@latest
-#   go install golang.org/x/vuln/cmd/govulncheck@latest
+# Staticcheck and govulncheck run at the versions pinned above, locally and in CI.
 check:
 	@echo "==> go build"
 	go build ./...
@@ -201,9 +202,9 @@ check:
 	@echo "==> go vet"
 	go vet ./...
 	@echo "==> staticcheck"
-	staticcheck ./...
+	go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
 	@echo "==> govulncheck"
-	govulncheck ./...
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 	@echo "all checks passed"
 
 ## ── CSS ──────────────────────────────────────────────────────────────────────

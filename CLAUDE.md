@@ -20,6 +20,7 @@ make mutation-test    # gremlins mutation testing; fails at or below MUTATION_EF
 make mutation-test MUTATION_DIFF=<ref>  # Mutate only code changed since <ref> (what CI runs)
 make fmt              # gofmt the repo
 make lint             # Run pinned golangci-lint (local only)
+make check            # Build, check formatting, vet, Staticcheck, govulncheck (same locally and in CI)
 
 # Database (export DATABASE_URL for migrate; sqlc needs cgo and a C compiler)
 make migrate-up                   # Apply pending migrations
