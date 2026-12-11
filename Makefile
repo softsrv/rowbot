@@ -5,6 +5,15 @@ COVERAGE_MIN     := 37.2
 DAISYUI_VERSION      := v5.7.4
 DAISYUI_SHA256       := 909c10413788d75efefecf5ef175cb1960c43125383bb0dcee613d95491b2339
 DAISYUI_THEME_SHA256 := 5c07cd4fb5be9dba7180cf83312d1dc7e3413bb492f82381834557a772c47b2a
+# Tailwind installers read these literal pins. Update all asset hashes with the release.
+TAILWIND_VERSION := v4.3.0
+TAILWIND_LINUX_X64_SHA256 := 73f0e5459054e5cfaa8ab6f3b940f3fbe0f13cc7fd83bc24e7c655033c203400
+TAILWIND_LINUX_ARM64_SHA256 := 8f48dcb72be3b351c10563c5329b4638ba8516820dc3b3a1609625a166e87cbd
+TAILWIND_LINUX_X64_MUSL_SHA256 := d861210e7c772e3b8a8b302d51bd4c8e2ab2e6f5dcb7545b16da6e9676c99079
+TAILWIND_LINUX_ARM64_MUSL_SHA256 := 9c106e815ce7ea99a65f91c13be2c51f00388dd3c0127c7a13a38f76cd1e26aa
+TAILWIND_MACOS_X64_SHA256 := 2ba252f770817091e6d0d12a84e0dd531bcc29aad1bfd9d976a3aff1a071b67a
+TAILWIND_MACOS_ARM64_SHA256 := 56b4bbc62dbdc4614a78930d9c6986423a2ec63e4e640144a59a5d95c914322e
+TAILWIND_INSTALL := sh scripts/install-tailwind-docker.sh local Makefile '$(BIN_DIR)/tailwind'
 # Mutation testing (make mutation-test). MUTATION_EFFICACY_MIN is a ratchet
 # that only goes up: measured 46.34% at 3d05d5c, and gremlins fails at
 # efficacy <= the bar, so the bar sits strictly below the measured value.
@@ -44,7 +53,7 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 .PHONY: dev stop run build test test-integration test-db-migrate test-cover coverage-gate mutation-test gremlins-install fmt lint check \
         check-test-database-url test-db-guard test-db-up test-db-down \
         test-integration-local \
-        daisyui-install tailwind tailwind-watch \
+        air daisyui-install tailwind-install tailwind tailwind-watch \
         migrate-up migrate-down migrate-create migrate-status check-database-url \
         sqlc-generate db-reset \
         docker-build docker-run prod release clean
@@ -63,9 +72,10 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 # lose the race and the server embeds a build with no app.css until some other
 # watched file change forces a rebuild.
 dev: tailwind
-	@trap 'kill 0' INT TERM; \
+	@tw="$$( $(TAILWIND_INSTALL) )" || exit 1; \
+	  trap 'kill 0' INT TERM; \
 	  $(AIR) & \
-	  tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch & \
+	  "$$tw" -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch & \
 	  wait
 
 # Kill any stray dev processes left over from a previous session.
@@ -234,11 +244,14 @@ daisyui-install:
 	mv -f "$$stage/daisyui-theme.mjs" "$$dest/daisyui-theme.mjs"; \
 	echo "DaisyUI bundles downloaded to $$dest/"
 
+tailwind-install:
+	@$(TAILWIND_INSTALL)
+
 tailwind:
-	tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --minify
+	@tw="$$( $(TAILWIND_INSTALL) )" && "$$tw" -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --minify
 
 tailwind-watch:
-	tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch
+	@tw="$$( $(TAILWIND_INSTALL) )" && "$$tw" -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch
 
 ## ── Database ─────────────────────────────────────────────────────────────────
 

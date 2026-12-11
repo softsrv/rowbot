@@ -32,13 +32,16 @@ make sqlc-generate                # Regenerate internal/db/ from db/queries/
 # CSS
 # To upgrade DaisyUI, update its version and both SHA-256 pins in Makefile first.
 make daisyui-install  # Download and verify the pinned DaisyUI .mjs bundles
+make tailwind-install # Fetch and verify the pinned standalone CLI (also automatic below)
 make tailwind         # One-shot CSS build
-make tailwind-watch   # Watch mode (called by make dev)
+make tailwind-watch   # Watch mode
 
 # Docker
 make docker-build     # Build dev image
 make prod             # Build production image (multi-stage, distroless, non-root)
 ```
+
+`make dev`, `make air`, `make lint`, and the database generation and migration targets use Go tools pinned in the Makefile, without a separate install. Tailwind uses a checksum-verified standalone binary for Linux or macOS (x64 or arm64) under `bin/tailwind/`; the installer needs `curl` and `sha256sum` (from coreutils on macOS). To upgrade Tailwind locally and in Docker, update `TAILWIND_VERSION` and all its asset hashes in the Makefile.
 
 `make coverage-gate` measures unit-test coverage only (excluding sqlc-generated `internal/db/`; untested hand-written packages like `cmd/*` and `internal/oauth` count as 0%). It enforces a minimum coverage bar of 37.2%, configured in `COVERAGE_MIN` in the `Makefile`. `COVERAGE_MIN` is a ratchet that only goes up, and CI blocks any pull request below it.
 

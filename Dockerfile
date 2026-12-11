@@ -8,19 +8,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 # Download Tailwind CSS standalone CLI (no Node/npm required)
-RUN apk add --no-cache curl libstdc++ && \
-    ARCH=$(uname -m) && \
-    if [ "$ARCH" = "aarch64" ]; then \
-        TW_ARCH="arm64-musl"; \
-        TW_HASH="9c106e815ce7ea99a65f91c13be2c51f00388dd3c0127c7a13a38f76cd1e26aa"; \
-    else \
-        TW_ARCH="x64-musl"; \
-        TW_HASH="d861210e7c772e3b8a8b302d51bd4c8e2ab2e6f5dcb7545b16da6e9676c99079"; \
-    fi && \
-    curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.0/tailwindcss-linux-${TW_ARCH}" \
-         -o /usr/local/bin/tailwindcss && \
-    echo "${TW_HASH}  /usr/local/bin/tailwindcss" | sha256sum -c && \
-    chmod +x /usr/local/bin/tailwindcss
+RUN apk add --no-cache curl libstdc++
+COPY Makefile ./Makefile
+COPY scripts/install-tailwind-docker.sh ./scripts/install-tailwind-docker.sh
+RUN sh scripts/install-tailwind-docker.sh docker Makefile /usr/local/bin/tailwindcss
 
 # Build Tailwind CSS
 COPY web/static/css/app.css ./web/static/css/app.css
