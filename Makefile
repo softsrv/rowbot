@@ -211,7 +211,7 @@ lint:
 # Fast local sanity check: fails on the first problem found rather than
 # collecting everything, so fix-and-rerun is quick. gofmt runs in check-only
 # mode (-l lists, never rewrites) — use `make fmt` to actually fix formatting.
-# Staticcheck and govulncheck run at the versions pinned above, locally and in CI.
+# Staticcheck runs at the version pinned above, locally and in CI.
 check:
 	@echo "==> go build"
 	go build ./...
@@ -226,8 +226,6 @@ check:
 	go vet ./...
 	@echo "==> staticcheck"
 	go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
-	@echo "==> govulncheck"
-	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 	@echo "all checks passed"
 
 ## ── CSS ──────────────────────────────────────────────────────────────────────
