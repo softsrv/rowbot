@@ -2,9 +2,19 @@
 FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 
 WORKDIR /build
+ENV GOTOOLCHAIN=local
 
-# Download dependencies first (layer cache)
+# Check the bundled toolchain against go.mod before downloading dependencies.
 COPY go.mod go.sum ./
+RUN set -eu; \
+    expected="$(awk '$1 == "toolchain" { if (++n == 1 && $2 ~ /^go[0-9]+\.[0-9]+\.[0-9]+$/ && NF == 2) version = $2 } END { if (n == 1) print version }' go.mod)"; \
+    if [ -z "$expected" ]; then \
+      echo 'Docker Go version: go.mod must declare one exact toolchain patch' >&2; exit 1; \
+    fi; \
+    actual="$(go env GOVERSION)"; \
+    if [ "$actual" != "$expected" ]; then \
+      echo "Docker Go version: builder bundles $actual, but go.mod requires $expected" >&2; exit 1; \
+    fi
 RUN go mod download
 
 # Download Tailwind CSS standalone CLI (no Node/npm required)
