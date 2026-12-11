@@ -21,7 +21,7 @@ make mutation-test MUTATION_DIFF=<ref>  # Mutate only code changed since <ref> (
 make fmt              # gofmt the repo
 make lint             # Run pinned golangci-lint (local only)
 make check            # Build, check formatting, vet, Staticcheck (same locally and in CI)
-make vulncheck        # Scan ./... against the live Go vulnerability database
+make vulncheck        # Scan ./... against the live Go vulnerability database (requires GNU timeout)
 
 # Database (export DATABASE_URL for migrate; sqlc needs cgo and a C compiler)
 make migrate-up                   # Apply pending migrations
@@ -43,6 +43,8 @@ make prod             # Build production image (multi-stage, distroless, non-roo
 ```
 
 `make dev`, `make air`, `make lint`, and the database generation and migration targets use Go tools pinned in the Makefile, without a separate install. Tailwind uses a checksum-verified standalone binary for Linux or macOS (x64 or arm64) under `bin/tailwind/`; the installer needs `curl` and `sha256sum` (from coreutils on macOS). To upgrade Tailwind locally and in Docker, update `TAILWIND_VERSION` and all its asset hashes in the Makefile.
+
+`make vulncheck` uses the pinned `GOVULNCHECK_VERSION`. It is not part of `make check` or PR/push CI: the **Vulnerability watch** workflow runs daily and can be dispatched manually. Findings and scan errors fail the watch, not the PR checks. GNU `timeout` limits the whole scan command to 10 minutes with a 10-second shutdown grace period; Actions independently limits the job to 15 minutes.
 
 `make coverage-gate` measures unit-test coverage only (excluding sqlc-generated `internal/db/`; untested hand-written packages like `cmd/*` and `internal/oauth` count as 0%). It enforces a minimum coverage bar of 37.2%, configured in `COVERAGE_MIN` in the `Makefile`. `COVERAGE_MIN` is a ratchet that only goes up, and CI blocks any pull request below it.
 

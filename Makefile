@@ -229,8 +229,9 @@ check:
 	@echo "all checks passed"
 
 # Separate from check: the live vulnerability database can change independently.
+# GNU timeout covers startup, tool download and scan, with 10s to shut down.
 vulncheck:
-	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -db https://vuln.go.dev ./...
+	timeout --verbose --kill-after=10s 10m go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -db https://vuln.go.dev ./...
 
 ## ── CSS ──────────────────────────────────────────────────────────────────────
 
