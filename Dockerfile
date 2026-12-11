@@ -18,7 +18,7 @@ RUN set -eu; \
 RUN go mod download
 
 # Download Tailwind CSS standalone CLI (no Node/npm required)
-RUN apk add --no-cache curl libstdc++
+RUN apk add --no-cache curl=8.23.0-r0 libstdc++=15.2.0-r5
 COPY Makefile ./Makefile
 COPY scripts/install-tailwind-docker.sh ./scripts/install-tailwind-docker.sh
 RUN sh scripts/install-tailwind-docker.sh docker Makefile /usr/local/bin/tailwindcss
@@ -40,7 +40,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
       ./cmd/app
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
-FROM gcr.io/distroless/static:latest
+FROM gcr.io/distroless/static@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
 
 # APP_ENV controls JSON logging, secure cookies, and debug-detail suppression
 # (see cmd/app/main.go). Bakes a default into the image via --build-arg
