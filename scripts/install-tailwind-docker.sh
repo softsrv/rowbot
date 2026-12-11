@@ -41,7 +41,7 @@ case "$mode" in
         esac ;;
 esac
 asset=tailwindcss-$platform-$arch$suffix
-version=$(read_pin TAILWIND_VERSION '^v[0-9]+\.[0-9]+\.[0-9]+$')
+version=$(read_pin TAILWIND_VERSION '^v[0-9]+[.][0-9]+[.][0-9]+$')
 hash=$(read_pin "TAILWIND_${key}_${arch_key}${key_suffix}_SHA256" '^[0-9a-f]+$')
 
 if [ "$mode" = local ]; then

@@ -175,7 +175,7 @@ case "$1" in
                     message="missing, malformed or duplicate $entry "
                     rewrite "$entry" ''
                     reject "$message"
-                    for value in '' latest '$(OTHER)' 'v4.3.0 extra' xyz; do
+                    for value in '' latest '$(OTHER)' 'v4.3.0 extra' v4x3x0 xyz; do
                         rewrite "$entry" "$entry := $value"
                         reject "$message"
                     done
