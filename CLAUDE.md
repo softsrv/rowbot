@@ -21,6 +21,7 @@ make mutation-test MUTATION_DIFF=<ref>  # Mutate only code changed since <ref> (
 make fmt              # gofmt the repo
 make lint             # Run pinned golangci-lint (local only)
 make check            # Build, check formatting, vet, Staticcheck (same locally and in CI)
+make vulncheck        # Scan ./... against the live Go vulnerability database
 
 # Database (export DATABASE_URL for migrate; sqlc needs cgo and a C compiler)
 make migrate-up                   # Apply pending migrations

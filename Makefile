@@ -60,7 +60,7 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 # — export DATABASE_URL in your shell first (e.g.
 # `set -a && source .env && set +a`) before running them.
 
-.PHONY: dev stop run build test test-integration test-db-migrate test-cover coverage-gate mutation-test gremlins-install fmt lint check \
+.PHONY: dev stop run build test test-integration test-db-migrate test-cover coverage-gate mutation-test gremlins-install fmt lint check vulncheck \
         check-test-database-url test-db-guard test-db-up test-db-down \
         test-integration-local \
         air daisyui-install tailwind-install tailwind tailwind-watch \
@@ -227,6 +227,10 @@ check:
 	@echo "==> staticcheck"
 	go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
 	@echo "all checks passed"
+
+# Separate from check: the live vulnerability database can change independently.
+vulncheck:
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -db https://vuln.go.dev ./...
 
 ## ── CSS ──────────────────────────────────────────────────────────────────────
 
