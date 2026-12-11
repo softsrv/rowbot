@@ -76,9 +76,7 @@ jobs:
 
       - name: Install gremlins
         run: |
-          GREMLINS_VERSION=$(sed -nE 's/^GREMLINS_VERSION[[:space:]]*:=[[:space:]]*//p' Makefile)
-          test -n "$GREMLINS_VERSION"
-          go install github.com/go-gremlins/gremlins/cmd/gremlins@${GREMLINS_VERSION}
+          make gremlins-install
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: make mutation-test

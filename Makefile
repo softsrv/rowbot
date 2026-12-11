@@ -41,7 +41,7 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 # — export DATABASE_URL in your shell first (e.g.
 # `set -a && source .env && set +a`) before running them.
 
-.PHONY: dev stop run build test test-integration test-db-migrate test-cover coverage-gate mutation-test fmt lint check \
+.PHONY: dev stop run build test test-integration test-db-migrate test-cover coverage-gate mutation-test gremlins-install fmt lint check \
         check-test-database-url test-db-guard test-db-up test-db-down \
         test-integration-local \
         daisyui-install tailwind tailwind-watch \
@@ -149,9 +149,7 @@ test-cover:
 # and so never fails the run (a config-file number is read correctly). A diff
 # with no in-scope mutants makes gremlins report 0% and exit 10; the recipe
 # turns that all-zero summary into a pass (NOT COVERED mutants still fail).
-# gremlins isn't part of the Go toolchain — install the version pinned in
-# GREMLINS_VERSION above once, e.g. for v0.6.0:
-#   go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+# Install the pinned Gremlins binary with make gremlins-install first.
 mutation-test:
 	@echo "==> gremlins mutation test (required efficacy above $(MUTATION_EFFICACY_MIN)%)"
 	@cfg="$$(mktemp)"; out="$$(mktemp)"; st="$$(mktemp)"; trap 'rm -f "$$cfg" "$$out" "$$st"' EXIT; \
@@ -167,6 +165,9 @@ mutation-test:
 		echo "gremlins failed (exit $$status) — see the test or tool error above"; \
 	fi; \
 	exit $$status
+
+gremlins-install:
+	go install github.com/go-gremlins/gremlins/cmd/gremlins@$(GREMLINS_VERSION)
 
 coverage-gate:
 	go test -coverprofile=coverage.out ./...
