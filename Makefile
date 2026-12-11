@@ -36,7 +36,17 @@ export TEST_DATABASE_URL DATABASE_URL
 # Throwaway credentials, a non-5432 host port so it never collides with the
 # dev DATABASE_URL, and a *_test database name the guard accepts.
 TEST_DB_CONTAINER := rowbot-test-db
-TEST_DB_IMAGE     := postgres:16-alpine
+# CI owns the image pin. Read only the literal check.services.postgres.image
+# field, and fail closed if the workflow no longer has that shape.
+TEST_DB_IMAGE = $(or $(shell awk '\
+  /^[^[:space:]#]/ { jobs = ($$0 == "jobs:"); check = services = postgres = 0 } \
+  jobs && /^  [^[:space:]#]/ { check = ($$0 == "  check:"); services = postgres = 0 } \
+  check && /^    [^[:space:]#]/ { services = ($$0 == "    services:"); postgres = 0 } \
+  services && /^      [^[:space:]#]/ { postgres = ($$0 == "      postgres:") } \
+  postgres && /^        image[[:space:]]*:/ { \
+    count++; if (NF == 2 && $$1 == "image:" && $$2 ~ /^postgres:16\.[0-9]+-alpine[0-9]+\.[0-9]+@sha256:[0-9a-f]+$$/ && length($$2) - index($$2, "@sha256:") == 71) image = $$2 \
+  } \
+  END { if (count == 1 && image != "") print image }' .github/workflows/ci.yml),$(error test-db-up: expected one literal digest-pinned check.services.postgres.image in .github/workflows/ci.yml))
 TEST_DB_PORT      := 55432
 TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_test?sslmode=disable
 
