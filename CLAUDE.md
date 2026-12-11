@@ -29,7 +29,8 @@ make migrate-status               # Show current migration version
 make sqlc-generate                # Regenerate internal/db/ from db/queries/
 
 # CSS
-make daisyui-install  # Download DaisyUI .mjs bundles (re-run on DaisyUI upgrades)
+# To upgrade DaisyUI, update its version and both SHA-256 pins in Makefile first.
+make daisyui-install  # Download and verify the pinned DaisyUI .mjs bundles
 make tailwind         # One-shot CSS build
 make tailwind-watch   # Watch mode (called by make dev)
 

@@ -2,6 +2,9 @@ APP_NAME         := rowbot
 BIN_DIR          := ./bin
 MODULE           := github.com/softsrv/rowbot
 COVERAGE_MIN     := 37.2
+DAISYUI_VERSION      := v5.7.4
+DAISYUI_SHA256       := 909c10413788d75efefecf5ef175cb1960c43125383bb0dcee613d95491b2339
+DAISYUI_THEME_SHA256 := 5c07cd4fb5be9dba7180cf83312d1dc7e3413bb492f82381834557a772c47b2a
 # Mutation testing (make mutation-test). MUTATION_EFFICACY_MIN is a ratchet
 # that only goes up: measured 46.34% at 3d05d5c, and gremlins fails at
 # efficacy <= the bar, so the bar sits strictly below the measured value.
@@ -201,14 +204,29 @@ check:
 
 ## ── CSS ──────────────────────────────────────────────────────────────────────
 
-# Download DaisyUI .mjs bundles next to app.css so the @plugin directive
-# can resolve them. Re-run this whenever you upgrade DaisyUI.
+# Download the pinned DaisyUI bundles next to app.css using curl and sha256sum.
+# To upgrade, bump DAISYUI_VERSION and both SHA-256 pins before running this target.
 daisyui-install:
-	curl -sLo web/static/css/daisyui.mjs \
-	  https://github.com/saadeghi/daisyui/releases/latest/download/daisyui.mjs
-	curl -sLo web/static/css/daisyui-theme.mjs \
-	  https://github.com/saadeghi/daisyui/releases/latest/download/daisyui-theme.mjs
-	@echo "DaisyUI bundles downloaded to web/static/css/"
+	@set -eu; \
+	dest=web/static/css; \
+	stage=$$(mktemp -d "$$dest/.daisyui.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	fetch() { \
+		asset=$$1; hash=$$2; \
+		curl -q -fsSL --connect-timeout 10 --max-time 60 --output "$$stage/$$asset" \
+		  "https://github.com/saadeghi/daisyui/releases/download/$(DAISYUI_VERSION)/$$asset" || { \
+			echo "DaisyUI: download failed for $$asset" >&2; exit 1; \
+		}; \
+		printf '%s  %s\n' "$$hash" "$$stage/$$asset" | sha256sum -c - || { \
+			echo "DaisyUI: checksum verification failed for $$asset" >&2; exit 1; \
+		}; \
+	}; \
+	fetch daisyui.mjs '$(DAISYUI_SHA256)'; \
+	fetch daisyui-theme.mjs '$(DAISYUI_THEME_SHA256)'; \
+	mv -f "$$stage/daisyui.mjs" "$$dest/daisyui.mjs"; \
+	mv -f "$$stage/daisyui-theme.mjs" "$$dest/daisyui-theme.mjs"; \
+	echo "DaisyUI bundles downloaded to $$dest/"
 
 tailwind:
 	tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --minify
