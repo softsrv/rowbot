@@ -11,6 +11,10 @@ DAISYUI_THEME_SHA256 := 5c07cd4fb5be9dba7180cf83312d1dc7e3413bb492f82381834557a7
 GREMLINS_VERSION      := v0.6.0
 MUTATION_EFFICACY_MIN := 46
 MUTATION_EXCLUDE      := -E '^internal/db/' -E '^cmd/'
+AIR_VERSION := v1.63.0
+AIR := go run github.com/air-verse/air@$(AIR_VERSION)
+GOLANGCI_LINT_VERSION := v2.15.0
+SQLC_VERSION := v1.31.1
 MIGRATE_VERSION := v4.20.1
 MIGRATE := go run -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@$(MIGRATE_VERSION)
 
@@ -29,8 +33,8 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 # test-integration migrates through go run at the pinned MIGRATE_VERSION, so
 # no install is needed; TEST_DATABASE_URL must name a disposable *_test
 # database (check-test-database-url refuses anything else, and refuses one
-# naming the same database as DATABASE_URL). The migrate-* targets keep the PATH binary:
-# `migrate` is a third-party CLI, not our code, so it can't load .env itself
+# naming the same database as DATABASE_URL). The migrate-* targets use the
+# same pinned CLI, which cannot load .env itself
 # — export DATABASE_URL in your shell first (e.g.
 # `set -a && source .env && set +a`) before running them.
 
@@ -57,7 +61,7 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 # watched file change forces a rebuild.
 dev: tailwind
 	@trap 'kill 0' INT TERM; \
-	  air & \
+	  $(AIR) & \
 	  tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch & \
 	  wait
 
@@ -68,7 +72,7 @@ stop:
 	@pkill -f 'tailwindcss.*--watch' 2>/dev/null || true
 
 air:
-	air
+	$(AIR)
 
 run:
 	go run ./cmd/app
@@ -176,7 +180,7 @@ fmt:
 	gofmt -w .
 
 lint:
-	golangci-lint run
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
 
 # Fast local sanity check: fails on the first problem found rather than
 # collecting everything, so fix-and-rerun is quick. gofmt runs in check-only
@@ -255,17 +259,17 @@ test-db-migrate: check-test-database-url
 	}
 
 migrate-up: check-database-url
-	migrate -path db/migrations -database "$(DATABASE_URL)" up
+	$(MIGRATE) -path db/migrations -database "$$DATABASE_URL" up
 
 migrate-down: check-database-url
-	migrate -path db/migrations -database "$(DATABASE_URL)" down 1
+	$(MIGRATE) -path db/migrations -database "$$DATABASE_URL" down 1
 
 migrate-create:
 	@test -n "$(NAME)" || (echo "Usage: make migrate-create NAME=<name>" && exit 1)
-	migrate create -ext sql -dir db/migrations -seq $(NAME)
+	$(MIGRATE) create -ext sql -dir db/migrations -seq $(NAME)
 
 migrate-status: check-database-url
-	migrate -path db/migrations -database "$(DATABASE_URL)" version
+	$(MIGRATE) -path db/migrations -database "$$DATABASE_URL" version
 
 check-database-url:
 	@test -n "$(DATABASE_URL)" || (echo "DATABASE_URL is not set — export it first, e.g.: set -a && source .env && set +a" && exit 1)
@@ -281,7 +285,7 @@ check-test-database-url:
 	@sh scripts/check-test-database-url.sh
 
 sqlc-generate:
-	sqlc generate -f db/sqlc.yaml
+	CGO_ENABLED=1 go run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) generate -f db/sqlc.yaml
 
 # Truncates every application table in DATABASE_URL, for wiping local dev
 # data clean. Refuses to run unless APP_ENV=development.

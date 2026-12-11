@@ -19,9 +19,9 @@ make coverage-gate    # Run unit tests and enforce coverage threshold (>= COVERA
 make mutation-test    # gremlins mutation testing; fails at or below MUTATION_EFFICACY_MIN
 make mutation-test MUTATION_DIFF=<ref>  # Mutate only code changed since <ref> (what CI runs)
 make fmt              # gofmt the repo
-make lint             # golangci-lint run
+make lint             # Run pinned golangci-lint (local only)
 
-# Database
+# Database (export DATABASE_URL for migrate; sqlc needs cgo and a C compiler)
 make migrate-up                   # Apply pending migrations
 make migrate-down                 # Roll back last migration
 make migrate-create NAME=<name>   # Create new migration pair
