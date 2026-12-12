@@ -4,16 +4,20 @@ import (
 	"fmt"
 	"go/ast"
 	"go/constant"
+	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 
@@ -117,24 +121,86 @@ func allowedConsts(rel string, file *ast.File, allowed map[declKey]bool) (map[to
 	return skip, ids
 }
 
-// emptyImporter answers every import with an empty, complete package. The
-// guard type-checks one package at a time with the standard library's
-// go/types alone: constants of other packages (names.PathAuthRefresh) stay
-// unresolved, so a reference to one is opaque, which is what makes it legal.
-type emptyImporter struct{}
+// modulePath is the import path of the module the guard scans; a package's
+// module-relative directory is its import path without this prefix.
+const modulePath = "github.com/softsrv/rowbot"
 
-func (emptyImporter) Import(p string) (*types.Package, error) {
-	pkg := types.NewPackage(p, path.Base(p))
-	pkg.MarkComplete()
-	return pkg, nil
+// moduleRoot is the directory of go.mod: tests run in scripts/.
+func moduleRoot() (string, error) { return filepath.Abs("..") }
+
+// exports maps import paths to the compiler export data go list reports for
+// them, built from the module root so that both standard-library and module
+// packages resolve. It is filled once for every dependency of the module and
+// then per path for any import outside that set (a fixture's, or a file
+// excluded from the build).
+var exports struct {
+	once  sync.Once
+	mu    sync.Mutex
+	files map[string]string
+	err   error
 }
 
-// checkPackage type-checks the files of one package so that every constant
-// declared in it, at top level or in a function at any nesting, has the
-// binding and value go/types gives it at each use. Errors (unresolved imports,
-// undefined fixture types) are expected and ignored: go/types still records
-// every constant value it can decide.
-func checkPackage(fset *token.FileSet, pkg map[string]*ast.File) *types.Info {
+// goListExports runs go list -export from the module root over args and
+// returns import path -> export data file.
+func goListExports(args ...string) (map[string]string, error) {
+	root, err := moduleRoot()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command("go", append([]string{"list", "-export", "-f", "{{.ImportPath}}\t{{.Export}}"}, args...)...)
+	cmd.Dir = root
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list -export %s: %v: %s", strings.Join(args, " "), err, stderr.String())
+	}
+	m := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if p, f, ok := strings.Cut(line, "\t"); ok && f != "" {
+			m[p] = f
+		}
+	}
+	return m, nil
+}
+
+// openExport opens the export data of the package at import path p.
+func openExport(p string) (io.ReadCloser, error) {
+	exports.once.Do(func() { exports.files, exports.err = goListExports("-deps", "./...") })
+	exports.mu.Lock()
+	defer exports.mu.Unlock()
+	if exports.err != nil {
+		return nil, exports.err
+	}
+	f, ok := exports.files[p]
+	if !ok {
+		m, err := goListExports(p)
+		if err != nil {
+			return nil, err
+		}
+		if f, ok = m[p]; !ok {
+			return nil, fmt.Errorf("go list reports no export data for %q", p)
+		}
+		exports.files[p] = f
+	}
+	return os.Open(f)
+}
+
+// checkedPackage is one package as go/types decided it: info holds every
+// binding and constant value, errs every error that kept go/types from
+// deciding something. A package with any error is not fully evaluated.
+type checkedPackage struct {
+	info *types.Info
+	errs []types.Error
+}
+
+// checkPackage type-checks the files of one package against the real
+// packages they import (compiler export data, standard library and module
+// alike), so that every constant declared in it, at top level or in a
+// function at any nesting, has the binding and value go/types gives it at each
+// use, whatever package its type comes from. Every error is kept: a file with
+// one is reported as unevaluated by scanFile, never scanned as clean.
+func checkPackage(fset *token.FileSet, pkg map[string]*ast.File) *checkedPackage {
 	rels := make([]string, 0, len(pkg))
 	for rel := range pkg {
 		rels = append(rels, rel)
@@ -149,38 +215,84 @@ func checkPackage(fset *token.FileSet, pkg map[string]*ast.File) *types.Info {
 		Defs:  map[*ast.Ident]types.Object{},
 		Uses:  map[*ast.Ident]types.Object{},
 	}
-	conf := types.Config{Importer: emptyImporter{}, Error: func(error) {}}
+	c := &checkedPackage{info: info}
+	conf := types.Config{
+		Importer: importer.ForCompiler(fset, "gc", openExport),
+		Error: func(err error) {
+			te, ok := err.(types.Error)
+			if !ok {
+				te = types.Error{Fset: fset, Msg: err.Error()}
+			}
+			c.errs = append(c.errs, te)
+		},
+	}
 	_, _ = conf.Check("guarded", fset, files, info)
-	return info
+	return c
 }
 
-// canonicalConsts returns the objects of the allowed declarations in pkg:
-// the canonical constants, which stay opaque so that a reference to one is
-// legal.
-func canonicalConsts(pkg map[string]*ast.File, allowed map[declKey]bool, info *types.Info) map[types.Object]bool {
-	out := map[types.Object]bool{}
+// canonicalConsts returns a test for the canonical constants of rule r: the
+// allowed declarations in pkg, matched by their object, and, among constants
+// imported from another package of the module, each declared in a file the
+// rule exempts (names.go) or by an allowed declaration (file, name and
+// value). A canonical constant stays opaque, so that a reference to one is
+// legal; every other imported constant has its real value, like a local one.
+func canonicalConsts(fset *token.FileSet, pkg map[string]*ast.File, r guardRule, info *types.Info) func(types.Object) bool {
+	local := map[types.Object]bool{}
 	for rel, f := range pkg {
-		_, ids := allowedConsts(rel, f, allowed)
+		_, ids := allowedConsts(rel, f, r.allowed)
 		for _, id := range ids {
 			if obj := info.Defs[id]; obj != nil {
-				out[obj] = true
+				local[obj] = true
 			}
 		}
 	}
-	return out
+	return func(obj types.Object) bool {
+		if obj == nil {
+			return false
+		}
+		if local[obj] {
+			return true
+		}
+		c, ok := obj.(*types.Const)
+		if !ok || c.Pkg() == nil || c.Val().Kind() != constant.String {
+			return false
+		}
+		dir, ok := strings.CutPrefix(c.Pkg().Path(), modulePath+"/")
+		if !ok {
+			return false
+		}
+		file := fset.Position(c.Pos()).Filename
+		if file == "" {
+			return false
+		}
+		rel := dir + "/" + filepath.Base(file)
+		return r.excluded(rel) || r.allowed[declKey{rel, c.Name(), constant.StringVal(c.Val())}]
+	}
 }
 
 // scanFile applies every rule to file, the module-relative path rel. pkg holds
 // every non-test file of file's package (rel path to file), file included, and
-// info is checkPackage's result over pkg.
-func scanFile(fset *token.FileSet, rel string, file *ast.File, pkg map[string]*ast.File, info *types.Info) []literalViolation {
+// checked is checkPackage's result over pkg. Each type error positioned in
+// file (or with no position) is reported first: the file was not fully
+// evaluated, so its scan cannot count as clean.
+func scanFile(fset *token.FileSet, rel string, file *ast.File, pkg map[string]*ast.File, checked *checkedPackage) []literalViolation {
 	var out []literalViolation
+	name := fset.File(file.Pos()).Name()
+	for _, e := range checked.errs {
+		pos := fset.Position(e.Pos)
+		if !e.Pos.IsValid() {
+			pos = token.Position{Filename: name, Line: 1}
+		}
+		if pos.Filename == name {
+			out = append(out, literalViolation{Pos: pos, Err: e.Msg})
+		}
+	}
 	for _, r := range guardRules {
 		if r.excluded(rel) {
 			continue
 		}
 		skip, _ := allowedConsts(rel, file, r.allowed)
-		out = append(out, findGuardedLiterals(fset, file, r.values, skip, info, canonicalConsts(pkg, r.allowed, info))...)
+		out = append(out, findGuardedLiterals(fset, file, r.values, skip, checked.info, canonicalConsts(fset, pkg, r, checked.info))...)
 	}
 	return out
 }
@@ -287,10 +399,14 @@ func guardedGoFiles(fsys fs.FS) ([]string, error) {
 	return out, err
 }
 
+// literalViolation is a guarded value spelled at Pos (Value, and the constant
+// Name that owns it), or, when Err is set, a type error at Pos that left the
+// file not fully evaluated.
 type literalViolation struct {
 	Pos   token.Position
 	Value string
 	Name  string
+	Err   string
 }
 
 // isExcluded reports whether the slash-separated, module-relative path of a
@@ -351,19 +467,19 @@ func flattenConcat(e ast.Expr, out []ast.Expr) []ast.Expr {
 // An operand that uses a canonical constant is opaque, and a lone reference
 // to a constant is never reported (its declaration is). Literals at a
 // position in skip are never reported.
-func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string, skip map[token.Pos]bool, info *types.Info, canonical map[types.Object]bool) []literalViolation {
+func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string, skip map[token.Pos]bool, info *types.Info, canonical func(types.Object) bool) []literalViolation {
 	var out []literalViolation
 	seen := map[token.Pos]bool{}
 	report := func(at token.Pos, v, name string) {
 		if !seen[at] {
 			seen[at] = true
-			out = append(out, literalViolation{fset.Position(at), v, name})
+			out = append(out, literalViolation{Pos: fset.Position(at), Value: v, Name: name})
 		}
 	}
 	value := func(e ast.Expr) (string, bool) {
 		opaque := false
 		ast.Inspect(e, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && canonical[info.Uses[id]] {
+			if id, ok := n.(*ast.Ident); ok && canonical(info.Uses[id]) {
 				opaque = true
 			}
 			return !opaque
@@ -408,17 +524,51 @@ func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string
 	return out
 }
 
+// fixturePrelude declares the stand-in types the inline fixtures use (a
+// request with Cookie, a writer with Header().Set, a mux, two composite
+// types, a handler value and a call), so that every fixture is complete Go:
+// a fixture with a type error is reported as unevaluated, like a real file.
+// A name the fixture declares itself is left out.
+var fixturePrelude = []struct{ name, decl string }{
+	{"R", "type R struct{}\nfunc (R) Cookie(string) string { return \"\" }\n"},
+	{"W", "type W struct{}\ntype hdr struct{}\nfunc (hdr) Set(string, string) {}\nfunc (W) Header() hdr { return hdr{} }\n"},
+	{"M", "type M struct{}\nfunc (M) Handle(string, any) {}\nfunc (M) HandleFunc(string, any) {}\n"},
+	{"C", "type C struct{ Name string }\n"},
+	{"Q", "type Q struct{ Provider, N string }\n"},
+	{"h", "var h any\n"},
+	{"g", "func g(s string) string { return s }\n"},
+}
+
+// withPrelude adds to pkg, beside the fixture files, one file of the same
+// package declaring every fixturePrelude name no fixture file declares.
+func withPrelude(t *testing.T, fset *token.FileSet, pkg map[string]*ast.File) {
+	t.Helper()
+	var name string
+	declared := map[string]bool{}
+	for _, f := range pkg {
+		name = f.Name.Name
+		for n := range f.Scope.Objects {
+			declared[n] = true
+		}
+	}
+	src := "package " + name + "\n"
+	for _, p := range fixturePrelude {
+		if !declared[p.name] {
+			src += p.decl
+		}
+	}
+	f, err := parser.ParseFile(fset, "fixture_prelude.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse prelude: %v", err)
+	}
+	pkg["fixture_prelude.go"] = f
+}
+
 // scanSource parses src as file name and returns its violations under every
 // rule, each rule applying its own path exclusions.
 func scanSource(t *testing.T, name, src string) []literalViolation {
 	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, name, src, 0)
-	if err != nil {
-		t.Fatalf("parse %s: %v", name, err)
-	}
-	pkg := map[string]*ast.File{name: f}
-	return scanFile(fset, name, f, pkg, checkPackage(fset, pkg))
+	return scanSources(t, name, map[string]string{name: src})
 }
 
 // scanSources parses srcs (file name to source, all one package) and returns
@@ -434,6 +584,7 @@ func scanSources(t *testing.T, target string, srcs map[string]string) []literalV
 		}
 		pkg[name] = f
 	}
+	withPrelude(t, fset, pkg)
 	return scanFile(fset, target, pkg[target], pkg, checkPackage(fset, pkg))
 }
 
@@ -468,12 +619,16 @@ func TestNoSessionCookieNameLiterals(t *testing.T) {
 		}
 		pkgs[key][rel] = f
 	}
-	infos := map[string]*types.Info{}
+	infos := map[string]*checkedPackage{}
 	for key, pkg := range pkgs {
 		infos[key] = checkPackage(fset, pkg)
 	}
 	for _, rel := range files {
 		for _, v := range scanFile(fset, rel, parsed[rel], pkgs[pkgOf[rel]], infos[pkgOf[rel]]) {
+			if v.Err != "" {
+				found = append(found, rel+":"+strconv.Itoa(v.Pos.Line)+": not fully evaluated, so not scanned: "+v.Err)
+				continue
+			}
 			found = append(found, rel+":"+strconv.Itoa(v.Pos.Line)+": literal "+strconv.Quote(v.Value)+" must be "+v.Name)
 		}
 	}
@@ -722,7 +877,12 @@ func TestProviderLiteralDetector(t *testing.T) {
 				}
 				return
 			}
-			if got := scanSource(t, tc.path, tc.src); len(got) != 0 {
+			srcs := map[string]string{tc.path: tc.src}
+			if strings.HasPrefix(tc.path, "internal/app/") && tc.path != oauthSvc {
+				// The canonical constants are declared where they really are.
+				srcs[oauthSvc] = realDecls
+			}
+			if got := scanSources(t, tc.path, srcs); len(got) != 0 {
 				t.Fatalf("unexpected violations: %+v", got)
 			}
 		})
@@ -739,10 +899,79 @@ func TestConstantsAcrossPackageFiles(t *testing.T) {
 	if len(got) != 1 || got[0].Pos.Line != 2 || got[0].Value != "discord" {
 		t.Fatalf("violations = %+v, want one \"discord\" at line 2", got)
 	}
-	// The same fragment declared in another package is not in scope.
+	// The same fragment declared in another package is not in scope: the
+	// target does not type-check, so it is reported as unevaluated, never as
+	// clean, and no literal is reported.
 	srcs["internal/app/other.go"] = "package app\nconst other = \"x\"\n"
-	if got := scanSources(t, target, srcs); len(got) != 0 {
-		t.Fatalf("unexpected violations: %+v", got)
+	got = scanSources(t, target, srcs)
+	if len(got) != 1 || got[0].Err == "" || got[0].Pos.Line != 2 {
+		t.Fatalf("violations = %+v, want one unevaluated-file error at line 2", got)
+	}
+}
+
+// TestImportedConstantTypes proves that constants typed or valued by imported
+// packages (standard library and module) are evaluated in full, and that a
+// file the guard cannot fully evaluate is reported, naming the file, never
+// passed as clean.
+func TestImportedConstantTypes(t *testing.T) {
+	const path = "internal/http/handlers/x.go"
+	reported := []struct {
+		name, src string
+		lines     []int
+	}{
+		{"split route through a constant of an imported string type", "package h\nimport \"html/template\"\nconst prefix template.URL = \"/auth/\"\nconst refresh = prefix + \"refresh\"\n", []int{4}},
+		{"split route through a typed fragment used in a function", "package h\nimport \"html/template\"\nconst prefix template.URL = \"/auth/\"\nfunc f() template.URL { return prefix + \"refresh\" }\n", []int{4}},
+		{"split cookie name through an imported string type", "package h\nimport \"html/template\"\nconst p template.HTML = \"access_\"\nvar n = p + \"token\"\n", []int{4}},
+		{"method pattern through an imported standard-library constant", "package h\nimport \"net/http\"\nvar p = http.MethodPost + \" /auth/\" + \"refresh\"\n", []int{3}},
+	}
+	for _, tc := range reported {
+		t.Run("reports "+tc.name, func(t *testing.T) {
+			var lines []int
+			for _, v := range scanSource(t, path, tc.src) {
+				if v.Err != "" {
+					t.Fatalf("fixture did not type-check: %+v", v)
+				}
+				lines = append(lines, v.Pos.Line)
+			}
+			if fmt.Sprint(lines) != fmt.Sprint(tc.lines) {
+				t.Fatalf("violations at lines %v, want %v", lines, tc.lines)
+			}
+		})
+	}
+
+	clean := []struct{ name, src string }{
+		{"a clean constant of an imported string type", "package h\nimport \"html/template\"\nconst home template.URL = \"/home\"\nvar u = home + \"/x\"\n"},
+		{"names constants joined with an imported typed constant", "package h\nimport (\n\t\"html/template\"\n\t\"net/http\"\n\n\t\"github.com/softsrv/rowbot/internal/http/names\"\n)\nvar u = template.URL(http.MethodPost + \" \" + names.PathAuthRefresh)\n"},
+	}
+	for _, tc := range clean {
+		t.Run("ignores "+tc.name, func(t *testing.T) {
+			if got := scanSource(t, path, tc.src); len(got) != 0 {
+				t.Fatalf("unexpected violations: %+v", got)
+			}
+		})
+	}
+
+	unevaluated := []struct{ name, src string }{
+		{"an import that cannot be loaded", "package h\nimport nope \"example.invalid/nope\"\nconst prefix nope.URL = \"/auth/\"\nconst refresh = prefix + \"refresh\"\n"},
+		{"an undefined type on a fragment", "package h\nconst prefix Undefined = \"/auth/\"\nconst refresh = prefix + \"refresh\"\n"},
+		{"an undefined identifier", "package h\nvar p = missing + \"refresh\"\n"},
+	}
+	for _, tc := range unevaluated {
+		t.Run("fails closed on "+tc.name, func(t *testing.T) {
+			got := scanSource(t, path, tc.src)
+			errs := 0
+			for _, v := range got {
+				if v.Err != "" {
+					errs++
+					if v.Pos.Filename != path {
+						t.Errorf("error names %q, want %q: %+v", v.Pos.Filename, path, v)
+					}
+				}
+			}
+			if errs == 0 {
+				t.Fatalf("file not fully evaluated was scanned as clean: %+v", got)
+			}
+		})
 	}
 }
 
