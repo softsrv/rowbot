@@ -9,6 +9,72 @@ import (
 	"testing"
 )
 
+// literalHashInCall returns the first Makefile line holding an unescaped #
+// inside a $(...) or ${...} call outside a recipe. Make before 4.3 (macOS
+// ships 3.81) starts a comment there and cuts the call off; CI's make 4.3+
+// cannot show it, so this check does.
+func literalHashInCall(makefile string) (int, string, bool) {
+	lines := strings.Split(makefile, "\n")
+	for i := 0; i < len(lines); i++ {
+		first, logical := i, lines[i]
+		for strings.HasSuffix(logical, "\\") && i+1 < len(lines) {
+			i++
+			logical = logical[:len(logical)-1] + "\n" + lines[i]
+		}
+		if strings.HasPrefix(logical, "\t") || strings.HasPrefix(strings.TrimSpace(logical), "#") {
+			continue // Recipes go to the shell verbatim; comment lines are comments.
+		}
+		var closers []byte
+		for j := 0; j < len(logical); j++ {
+			c := logical[j]
+			switch {
+			case c == '\\' && j+1 < len(logical):
+				j++ // An escaped character, \# included, is literal on every make.
+			case c == '$' && j+1 < len(logical) && logical[j+1] == '$':
+				j++
+			case c == '$' && j+1 < len(logical) && (logical[j+1] == '(' || logical[j+1] == '{'):
+				closers = append(closers, map[byte]byte{'(': ')', '{': '}'}[logical[j+1]])
+				j++
+			case len(closers) > 0 && c == closers[len(closers)-1]:
+				closers = closers[:len(closers)-1]
+			case len(closers) > 0 && (c == '(' && closers[len(closers)-1] == ')' || c == '{' && closers[len(closers)-1] == '}'):
+				closers = append(closers, closers[len(closers)-1])
+			case len(closers) > 0 && c == '#':
+				return first + 1, lines[first], true
+			case len(closers) == 0 && c == '#':
+				j = len(logical) // The rest is a comment on every make.
+			}
+		}
+	}
+	return 0, "", false
+}
+
+func TestMakefileCallsHaveNoLiteralHash(t *testing.T) {
+	for _, tc := range []struct {
+		name, makefile string
+		found          bool
+	}{
+		{"shell call", "X = $(shell awk '/[#]/')\n", true},
+		{"brace call", "X = ${shell echo #}\n", true},
+		{"nested call", "X = $(or $(shell echo a#b),y)\n", true},
+		{"continued call", "X = $(shell awk '\\\n  /[^#]/ ')\n", true},
+		{"inside parens in call", "X = $(shell echo (a#))\n", true},
+		{"escaped hash", "H := \\#\nX = $(shell echo \\#)\n", false},
+		{"hash variable", "X = $(shell awk '/[^$(HASH)]/')\n", false},
+		{"trailing comment", "X := $(Y) # note\n", false},
+		{"comment line", "# $(shell echo #)\n", false},
+		{"recipe", "t:\n\t@echo $(X) '#' $$(echo '#')\n", false},
+		{"make-escaped dollar", "X = $$(echo) # comment\n", false},
+	} {
+		if _, _, got := literalHashInCall(tc.makefile); got != tc.found {
+			t.Errorf("%s: literal hash found = %v, want %v", tc.name, got, tc.found)
+		}
+	}
+	if line, text, found := literalHashInCall(readPinFixture(t, "../Makefile")); found {
+		t.Fatalf("Makefile:%d has a literal # inside a function call; make before 4.3 reads it as a comment. Use $(HASH):\n%s", line, text)
+	}
+}
+
 func TestSharedPostgresImagePin(t *testing.T) {
 	const workflowPath = ".github/workflows/ci.yml"
 	workflow := readPinFixture(t, "../"+workflowPath)

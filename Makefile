@@ -38,11 +38,15 @@ export TEST_DATABASE_URL DATABASE_URL
 TEST_DB_CONTAINER := rowbot-test-db
 # CI owns the image pin. Read only the literal check.services.postgres.image
 # field, and fail closed if the workflow no longer has that shape.
+# Make before 4.3 (macOS ships 3.81) reads a literal hash inside a function
+# call as a comment, so function calls spell it $(HASH); scripts/postgres_pin_test.go
+# fails on a literal one.
+HASH := \#
 TEST_DB_IMAGE = $(or $(shell awk '\
-  /^[^[:space:]#]/ { jobs = ($$0 == "jobs:"); check = services = postgres = 0 } \
-  jobs && /^  [^[:space:]#]/ { check = ($$0 == "  check:"); services = postgres = 0 } \
-  check && /^    [^[:space:]#]/ { services = ($$0 == "    services:"); postgres = 0 } \
-  services && /^      [^[:space:]#]/ { postgres = ($$0 == "      postgres:") } \
+  /^[^[:space:]$(HASH)]/ { jobs = ($$0 == "jobs:"); check = services = postgres = 0 } \
+  jobs && /^  [^[:space:]$(HASH)]/ { check = ($$0 == "  check:"); services = postgres = 0 } \
+  check && /^    [^[:space:]$(HASH)]/ { services = ($$0 == "    services:"); postgres = 0 } \
+  services && /^      [^[:space:]$(HASH)]/ { postgres = ($$0 == "      postgres:") } \
   postgres && /^        image[[:space:]]*:/ { \
     count++; if (NF == 2 && $$1 == "image:" && $$2 ~ /^postgres:16\.[0-9]+-alpine[0-9]+\.[0-9]+@sha256:[0-9a-f]+$$/ && length($$2) - index($$2, "@sha256:") == 71) image = $$2 \
   } \
