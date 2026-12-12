@@ -22,6 +22,28 @@ import (
 var guardedValues = map[string]string{
 	names.AccessTokenCookie:  "names.AccessTokenCookie",
 	names.RefreshTokenCookie: "names.RefreshTokenCookie",
+	names.EventTokenExpired:  "names.EventTokenExpired",
+	names.PathAuthRefresh:    "names.PathAuthRefresh",
+}
+
+// httpMethods are the methods a net/http mux pattern may put before its path
+// ("POST /auth/refresh"). A pattern is "[METHOD ][HOST]/PATH".
+var httpMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE"}
+
+// guardedName returns the constant that owns v when v is a guarded value, or
+// is a guarded value after one leading HTTP method and a single space.
+func guardedName(guarded map[string]string, v string) (string, bool) {
+	if name, ok := guarded[v]; ok {
+		return name, true
+	}
+	for _, m := range httpMethods {
+		if rest, ok := strings.CutPrefix(v, m+" "); ok {
+			if name, ok := guarded[rest]; ok {
+				return name, true
+			}
+		}
+	}
+	return "", false
 }
 
 // excludedFiles are the exact files that may spell a guarded value.
@@ -155,7 +177,7 @@ func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string
 						break
 					}
 					acc += v
-					if name, hit := guarded[acc]; hit {
+					if name, hit := guardedName(guarded, acc); hit {
 						out = append(out, literalViolation{fset.Position(ops[i].Pos()), acc, name})
 						i = j
 						break
@@ -165,7 +187,7 @@ func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string
 			return false
 		case *ast.BasicLit:
 			if v, ok := stringLit(x); ok {
-				if name, hit := guarded[v]; hit {
+				if name, hit := guardedName(guarded, v); hit {
 					out = append(out, literalViolation{fset.Position(x.Pos()), v, name})
 				}
 			}
@@ -259,6 +281,14 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"guarded literal in a call inside a concatenation", "package x\nfunc f(r R) string { return \"a\" + r.Cookie(\"access_token\") }\n", []int{2}},
 		{"two guarded runs in one chain", "package x\nvar n = \"access_token\" + \",\" + \"refresh_\" + \"token\"\n", []int{2, 2}},
 		{"in a path not excluded", "package x\nvar n = \"access_token\"\n", []int{2}},
+		{"event name in a Header().Set call", "package x\nfunc f(w W) { w.Header().Set(\"HX-Trigger\", \"token-expired\") }\n", []int{2}},
+		{"bare refresh path", "package x\nvar p = \"/auth/refresh\"\n", []int{2}},
+		{"POST mux pattern", "package x\nfunc f(m M) { m.HandleFunc(\"POST /auth/refresh\", h) }\n", []int{2}},
+		{"GET mux pattern", "package x\nfunc f(m M) { m.Handle(\"GET /auth/refresh\", h) }\n", []int{2}},
+		{"split refresh path", "package x\nvar p = \"/auth/\" + \"refresh\"\n", []int{2}},
+		{"split method pattern", "package x\nvar p = \"POST \" + \"/auth/\" + \"refresh\"\n", []int{2}},
+		{"split event name", "package x\nvar e = \"token-\" + \"expired\"\n", []int{2}},
+		{"refresh path inside a longer chain", "package x\nfunc f(s string) string { return s + \"/auth/refresh\" + \"?next=\" + s }\n", []int{2}},
 	}
 	for _, tc := range reported {
 		t.Run("reports "+tc.name, func(t *testing.T) {
@@ -292,6 +322,13 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"guarded name split across a literal boundary", "package x\nvar n = \"refresh_\" + \"token: missing\"\n"},
 		{"comment", "package x\n// access_token\nvar n = 1\n"},
 		{"integer", "package x\nvar n = 1 + 2\n"},
+		{"auth prefix only", "package x\nvar p = \"/auth/\"\n"},
+		{"refresh path with a suffix", "package x\nvar p = \"/auth/refresh/x\"\n"},
+		{"silent refresh path", "package x\nvar p = \"/auth/silent-refresh\"\n"},
+		{"unknown method before the path", "package x\nvar p = \"FETCH /auth/refresh\"\n"},
+		{"method with no space", "package x\nvar p = \"POST/auth/refresh\"\n"},
+		{"method with two spaces", "package x\nvar p = \"POST  /auth/refresh\"\n"},
+		{"names constants", "package x\nimport \"github.com/softsrv/rowbot/internal/http/names\"\nvar p = \"POST \" + names.PathAuthRefresh\nvar e = names.EventTokenExpired\n"},
 	}
 	for _, tc := range clean {
 		t.Run("ignores "+tc.name, func(t *testing.T) {
