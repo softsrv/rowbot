@@ -96,11 +96,6 @@ func (w Workout) Pieces() []Split {
 	return w.Splits
 }
 
-// IsIntervals reports whether the workout used intervals (vs. splits).
-func (w Workout) IsIntervals() bool {
-	return len(w.Intervals) > 0
-}
-
 // Result holds the data for a single Concept2 Logbook workout result.
 type Result struct {
 	ID            int64             `json:"id"`
@@ -122,69 +117,8 @@ type Result struct {
 	HeartRate     *HeartRateSummary `json:"heart_rate,omitempty"`
 }
 
-// AveragePace returns the result's average pace per 500m in tenths of a
-// second, computed from total distance and time using the same formula as
-// Split.Pace(). The API's own "pace" field is unreliable in practice (often
-// zero even on single-result fetches despite docs suggesting otherwise), so
-// callers displaying pace should use this instead of the raw Pace field.
-// Returns 0 if distance is zero.
-func (r Result) AveragePace() int64 {
-	if r.Distance <= 0 {
-		return 0
-	}
-	return int64(float64(r.Time) * 500 / r.Distance)
-}
-
-// Watts returns the result's average power output in watts, per Concept2's
-// published formula (https://www.concept2.com/training/watts-calculator):
-// watts = 2.80 / pace³, where pace is seconds per metre. Computed directly
-// from total time and distance (not via AveragePace()) to avoid compounding
-// rounding error. Returns 0 if distance or time is zero/negative.
-func (r Result) Watts() float64 {
-	if r.Distance <= 0 || r.Time <= 0 {
-		return 0
-	}
-	paceSecPerMeter := (float64(r.Time) / 10) / r.Distance
-	return 2.80 / (paceSecPerMeter * paceSecPerMeter * paceSecPerMeter)
-}
-
 type resultResponse struct {
 	Data Result `json:"data"`
-}
-
-type resultListResponse struct {
-	Data []Result `json:"data"`
-}
-
-// ListResults fetches the most recent Concept2 Logbook results for the
-// authenticated user. limit controls the page size (max varies by API).
-func ListResults(ctx context.Context, client *http.Client, apiBase, accessToken string, limit int) ([]Result, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	url := fmt.Sprintf("%s/api/users/me/results?per_page=%d", apiBase, limit)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("concept2 list results: build request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("concept2 list results: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("concept2 list results: status %d: %s", resp.StatusCode, bytes.TrimSpace(bodyBytes))
-	}
-
-	var wrapper resultListResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&wrapper); err != nil {
-		return nil, fmt.Errorf("concept2 list results: decode: %w", err)
-	}
-	return wrapper.Data, nil
 }
 
 // maxResultBodyBytes caps the size of a single-result response from the

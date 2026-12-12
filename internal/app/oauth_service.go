@@ -351,40 +351,6 @@ func (s *OAuthService) GetConcept2Identity(ctx context.Context, userID uuid.UUID
 	})
 }
 
-// RefreshConcept2Token fetches a fresh access token using the stored refresh
-// token and updates the oauth_tokens row. Call this before any Concept2 API
-// request when the stored token may be expired.
-func (s *OAuthService) RefreshConcept2Token(ctx context.Context, userID uuid.UUID) error {
-	identity, err := s.q.GetOAuthIdentityByUserAndProvider(ctx, db.GetOAuthIdentityByUserAndProviderParams{
-		UserID:   userID,
-		Provider: concept2Provider,
-	})
-	if err != nil {
-		return fmt.Errorf("concept2 identity not found: %w", err)
-	}
-
-	stored, err := s.q.GetOAuthTokenByIdentity(ctx, identity.ID)
-	if err != nil {
-		return fmt.Errorf("get concept2 token: %w", err)
-	}
-
-	if len(stored.RefreshTokenEnc) == 0 {
-		return fmt.Errorf("concept2 refresh token not stored")
-	}
-
-	refreshPlain, err := s.encrypter.Decrypt(stored.RefreshTokenEnc)
-	if err != nil {
-		return fmt.Errorf("decrypt concept2 refresh token: %w", err)
-	}
-
-	tok, err := s.concept2.RefreshToken(ctx, string(refreshPlain))
-	if err != nil {
-		return fmt.Errorf("concept2 token refresh: %w", err)
-	}
-
-	return s.storeEncryptedTokens(ctx, s.q, identity.ID, tok.AccessToken, tok.RefreshToken, tok.Scope, tok.ExpiresIn)
-}
-
 // RefreshDiscordToken fetches a fresh access token using the stored refresh
 // token and updates the oauth_tokens row. Call this before any Discord API
 // request when the stored token may be expired.

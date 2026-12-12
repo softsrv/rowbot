@@ -26,29 +26,29 @@ func rowExists(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query stri
 	return found
 }
 
-func TestIntegration_UserService_GetByID(t *testing.T) {
+func TestIntegration_GetUserByID(t *testing.T) {
 	pool := testDB(t)
 	ctx := context.Background()
-	svc := app.NewUserService(db.New(pool))
+	q := db.New(pool)
 
 	seeded := seedUser(t, pool)
 
-	got, err := svc.GetByID(ctx, seeded.ID)
+	got, err := q.GetUserByID(ctx, seeded.ID)
 	if err != nil {
-		t.Fatalf("GetByID existing user: %v", err)
+		t.Fatalf("GetUserByID existing user: %v", err)
 	}
 	if got.ID != seeded.ID {
-		t.Errorf("GetByID ID = %v, want %v", got.ID, seeded.ID)
+		t.Errorf("GetUserByID ID = %v, want %v", got.ID, seeded.ID)
 	}
 	if got.Email != seeded.Email {
-		t.Errorf("GetByID Email = %v, want %v", got.Email, seeded.Email)
+		t.Errorf("GetUserByID Email = %v, want %v", got.Email, seeded.Email)
 	}
 
-	// Unknown user id returns ErrUserNotFound
+	// Unknown user id returns pgx.ErrNoRows
 	unknownID := newID(t)
-	_, err = svc.GetByID(ctx, unknownID)
-	if !errors.Is(err, app.ErrUserNotFound) {
-		t.Fatalf("GetByID unknown user error = %v, want %v", err, app.ErrUserNotFound)
+	_, err = q.GetUserByID(ctx, unknownID)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("GetUserByID unknown user error = %v, want %v", err, pgx.ErrNoRows)
 	}
 
 	// Confirm directly from DB that unknown user indeed does not exist
@@ -263,14 +263,15 @@ func TestIntegration_UserService_DeleteAccount(t *testing.T) {
 func TestIntegration_UserService_SetSetupProgress(t *testing.T) {
 	pool := testDB(t)
 	ctx := context.Background()
-	svc := app.NewUserService(db.New(pool))
+	q := db.New(pool)
+	svc := app.NewUserService(q)
 
 	user := seedUser(t, pool)
 
 	// Default setup progress is 1
-	got, err := svc.GetByID(ctx, user.ID)
+	got, err := q.GetUserByID(ctx, user.ID)
 	if err != nil {
-		t.Fatalf("GetByID initial: %v", err)
+		t.Fatalf("GetUserByID initial: %v", err)
 	}
 	if got.SetupProgress != 1 {
 		t.Fatalf("initial setup_progress = %d, want 1", got.SetupProgress)
@@ -281,13 +282,13 @@ func TestIntegration_UserService_SetSetupProgress(t *testing.T) {
 		t.Fatalf("SetSetupProgress 3: %v", err)
 	}
 
-	// Fresh read via UserService
-	updated, err := svc.GetByID(ctx, user.ID)
+	// Fresh read via the db query
+	updated, err := q.GetUserByID(ctx, user.ID)
 	if err != nil {
-		t.Fatalf("GetByID after SetSetupProgress: %v", err)
+		t.Fatalf("GetUserByID after SetSetupProgress: %v", err)
 	}
 	if updated.SetupProgress != 3 {
-		t.Errorf("GetByID SetupProgress = %d, want 3", updated.SetupProgress)
+		t.Errorf("GetUserByID SetupProgress = %d, want 3", updated.SetupProgress)
 	}
 
 	// Directly query DB table to verify persistence

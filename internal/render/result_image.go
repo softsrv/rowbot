@@ -103,10 +103,8 @@ func RenderResultPNG(result concept2.Result) ([]byte, error) {
 	// The summary row is a synthetic Split built from the result's own
 	// totals/averages. Its Pace()/Watts() use the exact same formula as
 	// Split's, computed from these same Time/Distance fields, so this
-	// renders identically to calling Result.AveragePace()/Watts() directly
-	// — letting the summary row (and the hero stats band) reuse every
-	// value function rather than needing a parallel set for
-	// concept2.Result.
+	// lets the summary row (and the hero stats band) reuse every value
+	// function rather than needing a parallel set for concept2.Result.
 	summary := concept2.Split{
 		Time:       result.Time,
 		Distance:   result.Distance,

@@ -88,14 +88,6 @@ func PongResponse() InteractionResponse {
 	return InteractionResponse{Type: ResponseTypePong}
 }
 
-// MessageResponse sends a visible channel message in response to a command.
-func MessageResponse(content string) InteractionResponse {
-	return InteractionResponse{
-		Type: ResponseTypeChannelMessageWithSource,
-		Data: &InteractionResponseData{Content: content},
-	}
-}
-
 // EphemeralResponse sends a message visible only to the invoking user.
 func EphemeralResponse(content string) InteractionResponse {
 	return InteractionResponse{
