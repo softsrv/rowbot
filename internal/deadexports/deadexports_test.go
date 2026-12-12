@@ -137,12 +137,14 @@ func relDir(p *packages.Package) string {
 // index gathers every named non-interface type declared in the module and
 // every interface declared outside it.
 //
-// Module types are every type name defined anywhere in a module package's
-// files (package-level or function-local, generated files included) plus
-// every concrete instantiation of a generic type, so a type that implements
-// an interface only as a local wrapper or as Wrap[int] is still an
-// implementer. A generic type's uninstantiated origin is skipped: its
-// instantiations stand for it.
+// Module types are every concrete named type declared in a module package
+// that the type checker recorded anywhere in a module package: the type of
+// every expression (types.Info.Types), of every defined and used object, and
+// of every instance, each unwrapped through the types it is spelled from
+// (parts). So a function-local wrapper, Wrap[int] spelled out, and Wrap[int]
+// that exists only as the inferred result of a generic call are all
+// implementers. A generic origin, or an instance whose arguments hold type
+// parameters, is skipped: its concrete instances stand for it.
 //
 // External interfaces are discovered by method set, never by name: the
 // universe error plus every interface type a dependency declares or spells
@@ -168,21 +170,12 @@ func (a *analysis) index(roots []*packages.Package) {
 		}
 		return false
 	}
-	seenNamed := map[*types.Named]bool{}
-	addNamed := func(t types.Type) {
-		named, ok := types.Unalias(t).(*types.Named)
-		if !ok || seenNamed[named] {
-			return
+	ix := &implIndex{module: map[*types.Package]bool{}, seen: map[types.Type]bool{}}
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		if p.Types != nil && inModule(p) {
+			ix.module[p.Types] = true
 		}
-		if named.TypeParams().Len() > 0 && named.TypeArgs().Len() == 0 {
-			return // an uninstantiated generic type; its instances are indexed
-		}
-		if _, isIface := named.Underlying().(*types.Interface); isIface {
-			return
-		}
-		seenNamed[named] = true
-		a.named = append(a.named, types.NewPointer(named))
-	}
+	})
 	seenIface := map[string][]*types.Interface{}
 	addIface := func(t types.Type) {
 		if t == nil {
@@ -213,13 +206,19 @@ func (a *analysis) index(roots []*packages.Package) {
 			if p.TypesInfo == nil {
 				return
 			}
+			for _, tv := range p.TypesInfo.Types {
+				ix.add(tv.Type)
+			}
 			for _, obj := range p.TypesInfo.Defs {
-				if tn, ok := obj.(*types.TypeName); ok && !tn.IsAlias() {
-					addNamed(tn.Type())
+				if obj != nil {
+					ix.add(obj.Type())
 				}
 			}
+			for _, obj := range p.TypesInfo.Uses {
+				ix.add(obj.Type())
+			}
 			for _, inst := range p.TypesInfo.Instances {
-				addNamed(inst.Type)
+				ix.add(inst.Type)
 			}
 			return
 		}
@@ -240,6 +239,97 @@ func (a *analysis) index(roots []*packages.Package) {
 			addIface(tv.Type)
 		}
 	})
+	a.named = ix.named
+}
+
+// implIndex collects every concrete named non-interface type declared in a
+// module package that occurs anywhere inside the types it is handed.
+type implIndex struct {
+	module map[*types.Package]bool
+	seen   map[types.Type]bool
+	named  []types.Type // *N for each collected named type
+}
+
+// add records the module named types in t and in every type it is built
+// from (see parts). A generic type whose arguments are or hold type
+// parameters is not concrete: it is walked but not recorded.
+func (ix *implIndex) add(t types.Type) {
+	if t == nil || ix.seen[t] {
+		return
+	}
+	ix.seen[t] = true
+	for _, c := range parts(t) {
+		ix.add(c)
+	}
+	n, ok := t.(*types.Named)
+	if !ok || !ix.module[n.Obj().Pkg()] || hasTypeParam(n, map[types.Type]bool{}) {
+		return
+	}
+	if n.TypeParams().Len() > 0 && n.TypeArgs().Len() == 0 {
+		return // an uninstantiated generic type; its instances stand for it
+	}
+	ix.add(n.Underlying())
+	if _, isIface := n.Underlying().(*types.Interface); !isIface {
+		ix.named = append(ix.named, types.NewPointer(n))
+	}
+}
+
+// parts returns the types t is spelled from: the element of a pointer,
+// slice, array or chan, a map's key and element, a signature's params and
+// results, a tuple's or struct's member types, an interface's method
+// signatures, an alias's target and a named type's type arguments.
+func parts(t types.Type) []types.Type {
+	var out []types.Type
+	switch t := t.(type) {
+	case *types.Alias:
+		out = append(out, types.Unalias(t))
+	case *types.Pointer:
+		out = append(out, t.Elem())
+	case *types.Slice:
+		out = append(out, t.Elem())
+	case *types.Array:
+		out = append(out, t.Elem())
+	case *types.Chan:
+		out = append(out, t.Elem())
+	case *types.Map:
+		out = append(out, t.Key(), t.Elem())
+	case *types.Signature:
+		out = append(out, t.Params(), t.Results())
+	case *types.Tuple:
+		for i := 0; i < t.Len(); i++ {
+			out = append(out, t.At(i).Type())
+		}
+	case *types.Struct:
+		for i := 0; i < t.NumFields(); i++ {
+			out = append(out, t.Field(i).Type())
+		}
+	case *types.Interface:
+		for i := 0; i < t.NumMethods(); i++ {
+			out = append(out, t.Method(i).Type())
+		}
+	case *types.Named:
+		for i := 0; i < t.TypeArgs().Len(); i++ {
+			out = append(out, t.TypeArgs().At(i))
+		}
+	}
+	return out
+}
+
+// hasTypeParam reports whether t is or is spelled from a type parameter.
+func hasTypeParam(t types.Type, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	if _, ok := t.(*types.TypeParam); ok {
+		return true
+	}
+	for _, c := range parts(t) {
+		if c != nil && hasTypeParam(c, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // collect records p's exported funcs and methods outside generated files.
@@ -577,8 +667,8 @@ func TestFixtureNotReported(t *testing.T) {
 		"(" + fx + "Dog).Speak",        // implementer of a live interface call
 		"(" + fx + "Base).Walk",        // promoted into a function-local implementer
 		"(" + fx + "Fetcher).Fetch",    // promoted into a function-local implementer
-		"(" + fx + "RunBase).Run",      // promoted into a generic instantiation
-		"(" + fx + "Wrap[T]).Stop",     // declared on a generic, live via its instance
+		"(" + fx + "RunBase).Run",      // promoted into Wrap[int], an inferred call result
+		"(" + fx + "Wrap[T]).Stop",     // declared on a generic, live via inferred Wrap[int]
 		"(" + fx + "LiveInline).Ping",  // live inline interface call
 		"(" + fx + "MixImpl).Called",
 	} {

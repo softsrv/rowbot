@@ -34,10 +34,11 @@ func main() {
 	w.Walk()
 	w.Fetch()
 
-	// Only the instantiation Wrap[int] implements Runner.
-	var r Runner = Wrap[int]{}
+	// Only Wrap[int] implements Runner, and it is never spelled: it exists
+	// only as the inferred result of newWrap(1).
+	var r Runner = newWrap(1)
 	r.Run()
-	r.Stop()
+	r.Stop(1)
 
 	// encoding/json calls IsZero through its unexported isZeroer interface.
 	_, _ = json.Marshal(optPayload{})
@@ -142,11 +143,11 @@ type Fetcher struct{}
 
 func (Fetcher) Fetch() {}
 
-// Runner is implemented only by instantiations of the generic Wrap: Run is
-// promoted from RunBase, Stop is declared on the generic type.
+// Runner is implemented only by the instantiation Wrap[int]: Run is promoted
+// from RunBase, Stop(T) is declared on the generic type.
 type Runner interface {
 	Run()
-	Stop()
+	Stop(int)
 }
 type RunBase struct{}
 
@@ -157,7 +158,9 @@ type Wrap[T any] struct {
 	v T
 }
 
-func (Wrap[T]) Stop() {}
+func (Wrap[T]) Stop(T) {}
+
+func newWrap[T any](v T) Wrap[T] { return Wrap[T]{v: v} }
 
 // Opt satisfies encoding/json's unexported isZeroer; omitzero calls IsZero.
 type Opt struct{ set bool }
