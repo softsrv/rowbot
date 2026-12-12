@@ -151,7 +151,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 	})
 
 	mux.Handle("GET /auth/silent-refresh", refreshRL.Middleware(http.HandlerFunc(authH.SilentRefresh)))
-	mux.Handle("POST /auth/refresh", refreshRL.Middleware(http.HandlerFunc(authH.Refresh)))
+	mux.Handle("POST "+names.PathAuthRefresh, refreshRL.Middleware(http.HandlerFunc(authH.Refresh)))
 
 	// ── Protected routes ──────────────────────────────────────────────────────
 	mux.Handle("POST /auth/logout", authMW(http.HandlerFunc(authH.Logout)))

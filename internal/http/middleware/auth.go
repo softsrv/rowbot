@@ -70,7 +70,7 @@ func Authenticate(queries UserFetcher, jwtSecret string, secure bool) func(http.
 					// following the redirect — which always wins the race against
 					// that async refresh and sends the user to "/" regardless of
 					// whether the refresh would have succeeded.
-					w.Header().Set("HX-Trigger", "token-expired")
+					w.Header().Set("HX-Trigger", names.EventTokenExpired)
 					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
