@@ -63,7 +63,7 @@ func NewRowingService(q *db.Queries, concept2Client *oauth.Concept2Client, encry
 func (s *RowingService) ProcessResult(ctx context.Context, concept2UserID int64, resultID int64) error {
 	// 1. Look up oauth_identity for this Concept2 user.
 	identity, err := s.q.GetOAuthIdentityByProviderUserID(ctx, db.GetOAuthIdentityByProviderUserIDParams{
-		Provider:       "concept2",
+		Provider:       concept2Provider,
 		ProviderUserID: strconv.FormatInt(concept2UserID, 10),
 	})
 	if err != nil {

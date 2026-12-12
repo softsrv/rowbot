@@ -65,7 +65,7 @@ func (s *DiscordService) RegisterFromInteraction(ctx context.Context, discordUse
 	// OAuth. We fail open: a DB error here must not prevent the registration.
 	var linkedUserID pgtype.UUID
 	identity, err := s.q.GetOAuthIdentityByProviderUserID(ctx, db.GetOAuthIdentityByProviderUserIDParams{
-		Provider:       "discord",
+		Provider:       discordProvider,
 		ProviderUserID: discordUserID,
 	})
 	switch {

@@ -201,6 +201,32 @@ func TestDiscordServiceRegisterFromInteractionRegistrationCap(t *testing.T) {
 	})
 }
 
+func TestDiscordServiceRegisterFromInteractionIdentityLookupProvider(t *testing.T) {
+	recorder := &discordRegistrationQueryRecorder{count: 0, oauthErr: pgx.ErrNoRows}
+	svc := app.NewDiscordService(db.New(recorder), "", nil)
+
+	if _, err := svc.RegisterFromInteraction(context.Background(), "discord-user-9", "rower", "guild-1", "Guild One"); err != nil {
+		t.Fatalf("RegisterFromInteraction: %v", err)
+	}
+
+	found := false
+	for i, q := range recorder.queries {
+		if !strings.Contains(q, "FROM oauth_identities") {
+			continue
+		}
+		found = true
+		if got := recorder.args[i][0]; got != "discord" {
+			t.Fatalf("oauth_identities provider arg = %v, want discord", got)
+		}
+		if got := recorder.args[i][1]; got != "discord-user-9" {
+			t.Fatalf("oauth_identities provider_user_id arg = %v, want discord-user-9", got)
+		}
+	}
+	if !found {
+		t.Fatal("no oauth_identities query was issued")
+	}
+}
+
 func TestDiscordServiceRemoveChannelSettings(t *testing.T) {
 	ctx := context.Background()
 
