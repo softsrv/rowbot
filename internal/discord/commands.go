@@ -25,12 +25,17 @@ type ApplicationCommand struct {
 // this value restricts the command to admins and guild managers.
 var manageGuildPerm = "32"
 
+// CommandSetChannel is the name of the slash command that sets the guild's
+// Concept2 reporting channel. It is both registered with Discord (Commands) and
+// dispatched on by the interactions handler.
+const CommandSetChannel = "setchannel"
+
 // Commands is the authoritative list of slash commands this application exposes.
 // Add new commands here; they are registered on every startup via a bulk
 // overwrite (see RegisterCommands), which also deletes from Discord any
 // previously-registered command that's no longer listed here.
 var Commands = []ApplicationCommand{
-	{Type: 1, Name: "setchannel", Description: "Set the current channel as the Concept2 reporting channel", DefaultMemberPermissions: &manageGuildPerm},
+	{Type: 1, Name: CommandSetChannel, Description: "Set the current channel as the Concept2 reporting channel", DefaultMemberPermissions: &manageGuildPerm},
 }
 
 // RegisterCommands bulk-overwrites global application commands via Discord's REST

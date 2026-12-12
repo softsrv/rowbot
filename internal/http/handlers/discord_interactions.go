@@ -84,7 +84,7 @@ func (h *DiscordHandler) Interactions(w http.ResponseWriter, r *http.Request) {
 
 func (h *DiscordHandler) handleCommand(r *http.Request, interaction discord.Interaction) discord.InteractionResponse {
 	switch interaction.Data.Name {
-	case "setchannel":
+	case discord.CommandSetChannel:
 		return h.handleSetChannel(r, interaction)
 	default:
 		slog.WarnContext(r.Context(), "discord interactions: unknown command", "command", interaction.Data.Name)
