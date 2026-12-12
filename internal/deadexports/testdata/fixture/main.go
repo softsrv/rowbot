@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 )
@@ -23,8 +24,23 @@ func main() {
 	var s Speaker = Dog{}
 	s.Speak()
 
+	// Puppy is function-local: only it implements Walker, by embedding Base
+	// (Walk) and Fetcher (Fetch).
+	type Puppy struct {
+		Base
+		Fetcher
+	}
 	var w Walker = Puppy{}
 	w.Walk()
+	w.Fetch()
+
+	// Only the instantiation Wrap[int] implements Runner.
+	var r Runner = Wrap[int]{}
+	r.Run()
+	r.Stop()
+
+	// encoding/json calls IsZero through its unexported isZeroer interface.
+	_, _ = json.Marshal(optPayload{})
 
 	var p interface{ Ping() } = LiveInline{}
 	p.Ping()
@@ -112,13 +128,45 @@ type Dog struct{}
 
 func (Dog) Speak() {}
 
-// Base.Walk is promoted into Puppy and reached through a live Walker call.
-type Walker interface{ Walk() }
+// Base.Walk is promoted into the function-local Puppy in main and reached
+// through a live Walker call; Base alone does not implement Walker.
+type Walker interface {
+	Walk()
+	Fetch()
+}
 type Base struct{}
 
 func (Base) Walk() {}
 
-type Puppy struct{ Base }
+type Fetcher struct{}
+
+func (Fetcher) Fetch() {}
+
+// Runner is implemented only by instantiations of the generic Wrap: Run is
+// promoted from RunBase, Stop is declared on the generic type.
+type Runner interface {
+	Run()
+	Stop()
+}
+type RunBase struct{}
+
+func (RunBase) Run() {}
+
+type Wrap[T any] struct {
+	RunBase
+	v T
+}
+
+func (Wrap[T]) Stop() {}
+
+// Opt satisfies encoding/json's unexported isZeroer; omitzero calls IsZero.
+type Opt struct{ set bool }
+
+func (o Opt) IsZero() bool { return !o.set }
+
+type optPayload struct {
+	O Opt `json:"o,omitzero"`
+}
 
 type LiveInline struct{}
 
@@ -161,3 +209,7 @@ func (Router) ServeHTTP(http.ResponseWriter, *http.Request) {}
 func helper() { UsedByUnexported() }
 
 func UsedByUnexported() {}
+
+// OnlyFromGenerated is handwritten; its only reference is in gen.go, which
+// does not count as a caller.
+func OnlyFromGenerated() {}

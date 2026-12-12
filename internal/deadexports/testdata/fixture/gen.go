@@ -3,4 +3,4 @@
 package main
 
 // GeneratedFunc is exported and never used; generated files hold no candidates.
-func GeneratedFunc() {}
+func GeneratedFunc() { OnlyFromGenerated() }

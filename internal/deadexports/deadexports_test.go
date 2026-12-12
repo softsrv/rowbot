@@ -46,22 +46,24 @@ type cand struct {
 // analyze type-checks the module at dir (the packages matching patterns,
 // minus the module-relative directories in exclude) and decides which
 // exported funcs and methods no live code reaches. Live code is anything
-// outside a candidate: unexported declarations, package-level initializers,
-// generated files, excluded packages and exempt methods. A candidate is
+// outside a candidate in a handwritten file: unexported declarations,
+// package-level initializers, excluded packages and exempt methods. A
+// generated file is neither a candidate nor a caller. A candidate is
 // live when some live code uses it, or a live candidate does; uses inside
 // dead candidates, including calls to itself, count for nothing. Test files
 // are never loaded, so they do not count as uses.
 //
 // A selector on an interface (named, inline, embedded in a struct, or a type
 // parameter's constraint) is a use of the method on every module named type
-// that implements that interface, found by method lookup so a promoted
-// method is credited to the type that declares it. A method is exempt when
-// its type implements an interface declared outside the module (the universe
-// error, a loaded dependency's named interface) that has the method, or when
-// it has the signature of an errors.Is/As/Unwrap hook.
+// that implements that interface (package-level, function-local or a generic
+// instantiation), found by method lookup so a promoted method is credited to
+// the type that declares it. A method is exempt when its type implements an
+// interface declared outside the module (the universe error, or any
+// interface a loaded dependency declares or spells, exported or not) that
+// has the method, or when it has the signature of an errors.Is/As/Unwrap hook.
 //
-// Not covered: build-tagged files, reflection and string dispatch,
-// generic named types as interface implementers, and exported struct fields.
+// Not covered: build-tagged files, reflection and string dispatch other than
+// through a dependency's interface, and exported struct fields.
 // A load or type error, or zero candidates, is an error, never "no findings".
 func analyze(dir string, patterns, exclude []string) (*result, error) {
 	cfg := &packages.Config{
@@ -114,8 +116,8 @@ func analyze(dir string, patterns, exclude []string) (*result, error) {
 }
 
 type analysis struct {
-	external  []*types.Interface // interfaces declared outside the module
-	named     []types.Type       // *N for each module named non-interface type
+	external  []*types.Interface // interfaces declared or spelled outside the module
+	named     []types.Type       // *N for each module named non-interface type or instance
 	cands     map[*types.Func]*cand
 	implCache map[*types.Interface][]types.Type
 }
@@ -132,44 +134,110 @@ func relDir(p *packages.Package) string {
 	return rel
 }
 
-// index gathers the module's named types and every interface declared
-// outside the module (the universe error plus the exported named interfaces
-// of each loaded dependency).
+// index gathers every named non-interface type declared in the module and
+// every interface declared outside it.
+//
+// Module types are every type name defined anywhere in a module package's
+// files (package-level or function-local, generated files included) plus
+// every concrete instantiation of a generic type, so a type that implements
+// an interface only as a local wrapper or as Wrap[int] is still an
+// implementer. A generic type's uninstantiated origin is skipped: its
+// instantiations stand for it.
+//
+// External interfaces are discovered by method set, never by name: the
+// universe error plus every interface type a dependency declares or spells
+// (named, unexported such as encoding/json's isZeroer, function-local, or an
+// inline literal), deduplicated by identity.
 func (a *analysis) index(roots []*packages.Package) {
 	a.external = append(a.external, types.Universe.Lookup("error").Type().Underlying().(*types.Interface))
-	inModule := map[*packages.Package]bool{}
+	modPath := ""
 	for _, p := range roots {
-		inModule[p] = true
-		for _, name := range p.Types.Scope().Names() {
-			tn, ok := p.Types.Scope().Lookup(name).(*types.TypeName)
-			if !ok || tn.IsAlias() {
-				continue
-			}
-			named, ok := tn.Type().(*types.Named)
-			if !ok || named.TypeParams().Len() > 0 {
-				continue
-			}
-			if _, isIface := named.Underlying().(*types.Interface); !isIface {
-				a.named = append(a.named, types.NewPointer(named))
-			}
+		if p.Module != nil {
+			modPath = p.Module.Path
+			break
 		}
 	}
+	inModule := func(p *packages.Package) bool {
+		if p.Module != nil {
+			return p.Module.Path == modPath
+		}
+		for _, r := range roots {
+			if r == p {
+				return true
+			}
+		}
+		return false
+	}
+	seenNamed := map[*types.Named]bool{}
+	addNamed := func(t types.Type) {
+		named, ok := types.Unalias(t).(*types.Named)
+		if !ok || seenNamed[named] {
+			return
+		}
+		if named.TypeParams().Len() > 0 && named.TypeArgs().Len() == 0 {
+			return // an uninstantiated generic type; its instances are indexed
+		}
+		if _, isIface := named.Underlying().(*types.Interface); isIface {
+			return
+		}
+		seenNamed[named] = true
+		a.named = append(a.named, types.NewPointer(named))
+	}
+	seenIface := map[string][]*types.Interface{}
+	addIface := func(t types.Type) {
+		if t == nil {
+			return
+		}
+		it, ok := t.Underlying().(*types.Interface)
+		if !ok || it.NumMethods() == 0 {
+			return
+		}
+		var key []string
+		for i := 0; i < it.NumMethods(); i++ {
+			key = append(key, it.Method(i).Id())
+		}
+		k := strings.Join(key, ",")
+		for _, prev := range seenIface[k] {
+			if types.Identical(prev, it) {
+				return
+			}
+		}
+		seenIface[k] = append(seenIface[k], it)
+		a.external = append(a.external, it)
+	}
 	packages.Visit(roots, nil, func(p *packages.Package) {
-		if inModule[p] || p.Types == nil {
+		if p.Types == nil {
+			return
+		}
+		if inModule(p) {
+			if p.TypesInfo == nil {
+				return
+			}
+			for _, obj := range p.TypesInfo.Defs {
+				if tn, ok := obj.(*types.TypeName); ok && !tn.IsAlias() {
+					addNamed(tn.Type())
+				}
+			}
+			for _, inst := range p.TypesInfo.Instances {
+				addNamed(inst.Type)
+			}
 			return
 		}
 		for _, name := range p.Types.Scope().Names() {
-			tn, ok := p.Types.Scope().Lookup(name).(*types.TypeName)
-			if !ok || !tn.Exported() || tn.IsAlias() {
-				continue
+			if tn, ok := p.Types.Scope().Lookup(name).(*types.TypeName); ok {
+				addIface(tn.Type())
 			}
-			named, ok := tn.Type().(*types.Named)
-			if !ok || named.TypeParams().Len() > 0 {
-				continue
+		}
+		if p.TypesInfo == nil {
+			return
+		}
+		for _, obj := range p.TypesInfo.Defs {
+			if tn, ok := obj.(*types.TypeName); ok {
+				addIface(tn.Type())
 			}
-			if it, ok := named.Underlying().(*types.Interface); ok && it.NumMethods() > 0 {
-				a.external = append(a.external, it)
-			}
+		}
+		for _, tv := range p.TypesInfo.Types {
+			addIface(tv.Type)
 		}
 	})
 }
@@ -269,10 +337,14 @@ func isErrorsHook(fn *types.Func) bool {
 }
 
 // walk records, for every use of a candidate in p, who uses it: a live root
-// (an unexported or generated declaration, an initializer, an exempt method)
-// or the candidate whose body holds the use.
+// (an unexported declaration, an initializer, an exempt method) or the
+// candidate whose body holds the use. Generated files are skipped whole: a
+// reference from generated code is not a caller.
 func (a *analysis) walk(p *packages.Package, live map[*types.Func]bool) {
 	for _, f := range p.Syntax {
+		if ast.IsGenerated(f) {
+			continue
+		}
 		for _, d := range f.Decls {
 			var owner *cand
 			if fd, ok := d.(*ast.FuncDecl); ok {
@@ -474,6 +546,7 @@ func TestFixtureFindings(t *testing.T) {
 		fx + "ChainA",
 		fx + "ChainB",
 		fx + "DeadCaller",
+		fx + "OnlyFromGenerated",
 		fx + "SelfOnly",
 		fx + "TestOnlyFunc",
 		"(" + fx + "DeadImpl).Dead",
@@ -502,7 +575,10 @@ func TestFixtureNotReported(t *testing.T) {
 		fx + "UsedByUnexported",        // used from an unexported func
 		"(" + fx + "Counter).ViaValue", // method value
 		"(" + fx + "Dog).Speak",        // implementer of a live interface call
-		"(" + fx + "Base).Walk",        // promoted, reached through a live call
+		"(" + fx + "Base).Walk",        // promoted into a function-local implementer
+		"(" + fx + "Fetcher).Fetch",    // promoted into a function-local implementer
+		"(" + fx + "RunBase).Run",      // promoted into a generic instantiation
+		"(" + fx + "Wrap[T]).Stop",     // declared on a generic, live via its instance
 		"(" + fx + "LiveInline).Ping",  // live inline interface call
 		"(" + fx + "MixImpl).Called",
 	} {
@@ -535,6 +611,7 @@ func TestFixtureExemptions(t *testing.T) {
 		"(" + fx + "Router).ServeHTTP", // http.Handler
 		"(" + fx + "ScanOuter).ReadByte",
 		"(" + fx + "ScanInner).UnreadByte", // io.ByteScanner reached by promotion
+		"(" + fx + "Opt).IsZero",           // encoding/json's unexported isZeroer
 	} {
 		if !contains(res.Candidates, name) {
 			t.Errorf("%s is not a candidate", name)
