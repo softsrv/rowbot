@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -24,6 +25,78 @@ var guardedValues = map[string]string{
 	names.RefreshTokenCookie: "names.RefreshTokenCookie",
 	names.EventTokenExpired:  "names.EventTokenExpired",
 	names.PathAuthRefresh:    "names.PathAuthRefresh",
+}
+
+// providerValues are the provider names and the Discord slash-command name.
+// Each has one declaration (see allowedDecls); every other spelling is a
+// violation, in every non-test Go file: internal/oauth and cmd/mockc2 are not
+// exempt from this rule.
+var providerValues = map[string]string{
+	"discord":    "discordProvider (internal/app) or discord.CommandSetChannel",
+	"concept2":   "concept2Provider (internal/app)",
+	"setchannel": "discord.CommandSetChannel",
+}
+
+// declKey names one constant declaration whose value may spell a provider
+// value: the file it lives in, the constant's name and the value it declares.
+type declKey struct{ File, Name, Value string }
+
+// allowedDecls are the only places that spell a providerValues value.
+var allowedDecls = map[declKey]bool{
+	{"internal/discord/commands.go", "CommandSetChannel", "setchannel"}: true,
+	{"internal/app/oauth_service.go", "discordProvider", "discord"}:     true,
+	{"internal/app/oauth_service.go", "concept2Provider", "concept2"}:   true,
+}
+
+// guardRule is one value rule: the values it guards, the files it exempts
+// and the constant declarations it allows to spell them.
+type guardRule struct {
+	values   map[string]string
+	excluded func(rel string) bool
+	allowed  map[declKey]bool
+}
+
+var guardRules = []guardRule{
+	{values: guardedValues, excluded: isExcluded},
+	{values: providerValues, excluded: func(string) bool { return false }, allowed: allowedDecls},
+}
+
+// allowedLiterals returns the positions of the literals that are the value of
+// an allowed constant declaration in the file at rel. Only a single plain or
+// raw string literal as the value counts; a concatenation is never allowed.
+func allowedLiterals(rel string, file *ast.File, allowed map[declKey]bool) map[token.Pos]bool {
+	skip := map[token.Pos]bool{}
+	for _, d := range file.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, sp := range gd.Specs {
+			vs, ok := sp.(*ast.ValueSpec)
+			if !ok || len(vs.Names) != len(vs.Values) {
+				continue
+			}
+			for i, n := range vs.Names {
+				v, ok := stringLit(vs.Values[i])
+				if ok && allowed[declKey{rel, n.Name, v}] {
+					skip[vs.Values[i].Pos()] = true
+				}
+			}
+		}
+	}
+	return skip
+}
+
+// scanFile applies every rule to file, the module-relative path rel.
+func scanFile(fset *token.FileSet, rel string, file *ast.File) []literalViolation {
+	var out []literalViolation
+	for _, r := range guardRules {
+		if r.excluded(rel) {
+			continue
+		}
+		out = append(out, findGuardedLiterals(fset, file, r.values, allowedLiterals(rel, file, r.allowed))...)
+	}
+	return out
 }
 
 // httpMethods are the methods a net/http mux pattern may put before its path
@@ -155,7 +228,8 @@ func flattenConcat(e ast.Expr, out []ast.Expr) []ast.Expr {
 // or any contiguous run of literal operands of a "+" chain, however long the
 // chain and wherever it sits) whose value is a guarded value. Each run that
 // spells a guarded value is reported once, at its first literal.
-func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string) []literalViolation {
+// Literals at a position in skip are never reported.
+func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string, skip map[token.Pos]bool) []literalViolation {
 	var out []literalViolation
 	var visit func(n ast.Node) bool
 	visit = func(n ast.Node) bool {
@@ -186,7 +260,7 @@ func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string
 			}
 			return false
 		case *ast.BasicLit:
-			if v, ok := stringLit(x); ok {
+			if v, ok := stringLit(x); ok && !skip[x.Pos()] {
 				if name, hit := guardedName(guarded, v); hit {
 					out = append(out, literalViolation{fset.Position(x.Pos()), v, name})
 				}
@@ -198,21 +272,20 @@ func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string
 	return out
 }
 
-// scanSource parses src as file name and returns its violations, or none when
-// the path is excluded.
+// scanSource parses src as file name and returns its violations under every
+// rule, each rule applying its own path exclusions.
 func scanSource(t *testing.T, name, src string) []literalViolation {
 	t.Helper()
-	if isExcluded(name) {
-		return nil
-	}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, name, src, 0)
 	if err != nil {
 		t.Fatalf("parse %s: %v", name, err)
 	}
-	return findGuardedLiterals(fset, f, guardedValues)
+	return scanFile(fset, name, f)
 }
 
+// TestNoSessionCookieNameLiterals scans the real tree under every value rule
+// (cookies, refresh contract, providers and the setchannel command).
 func TestNoSessionCookieNameLiterals(t *testing.T) {
 	root, err := filepath.Abs("..")
 	if err != nil {
@@ -226,15 +299,12 @@ func TestNoSessionCookieNameLiterals(t *testing.T) {
 	var found []string
 	for _, rel := range files {
 		visited[rel] = true
-		if isExcluded(rel) {
-			continue
-		}
 		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, v := range findGuardedLiterals(fset, f, guardedValues) {
+		for _, v := range scanFile(fset, rel, f) {
 			found = append(found, rel+":"+strconv.Itoa(v.Pos.Line)+": literal "+strconv.Quote(v.Value)+" must be "+v.Name)
 		}
 	}
@@ -370,6 +440,79 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 			}
 			if got := scanSource(t, p, offending); len(got) != 1 {
 				t.Fatalf("want 1 violation, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestProviderLiteralDetector(t *testing.T) {
+	const (
+		oauthSvc = "internal/app/oauth_service.go"
+		commands = "internal/discord/commands.go"
+	)
+	realDecls := "package app\nconst discordProvider = \"discord\"\nconst concept2Provider = \"concept2\"\n"
+	reported := []struct {
+		name, path, src string
+		lines           []int
+	}{
+		{"Provider field in oauth_service.go", oauthSvc, realDecls + "var q = Q{Provider: \"discord\"}\n", []int{4}},
+		{"Provider field elsewhere in internal/app", "internal/app/discord_service.go", "package app\nvar q = Q{Provider: \"discord\"}\n", []int{2}},
+		{"Name field in commands.go outside the const", commands, "package discord\nconst CommandSetChannel = \"setchannel\"\nvar c = C{Name: \"setchannel\"}\n", []int{3}},
+		{"case in a handler", "internal/http/handlers/discord_interactions.go", "package h\nfunc f(n string) {\n\tswitch n {\n\tcase \"setchannel\":\n\t}\n}\n", []int{4}},
+		{"call argument", "internal/app/x.go", "package app\nfunc f() { g(\"concept2\") }\n", []int{2}},
+		{"raw string", "internal/app/x.go", "package app\nvar p = `concept2`\n", []int{2}},
+		{"discord under internal/oauth", "internal/oauth/discord.go", "package oauth\nvar p = \"discord\"\n", []int{2}},
+		{"concept2 under internal/oauth", "internal/oauth/concept2.go", "package oauth\nvar p = \"concept2\"\n", []int{2}},
+		{"discord under cmd/mockc2", "cmd/mockc2/main.go", "package main\nvar p = \"discord\"\n", []int{2}},
+		{"split set+channel", "internal/app/x.go", "package app\nvar c = \"set\" + \"channel\"\n", []int{2}},
+		{"split conc+ept2", "internal/app/x.go", "package app\nvar c = \"conc\" + \"ept2\"\n", []int{2}},
+		{"discordProvider declared in another file", "internal/app/other.go", realDecls, []int{2, 3}},
+		{"discordProvider with another value", oauthSvc, "package app\nconst discordProvider = \"concept2\"\n", []int{2}},
+		{"const with the wrong name", oauthSvc, "package app\nconst otherProvider = \"discord\"\n", []int{2}},
+		{"allowed name declared as a var", oauthSvc, "package app\nvar discordProvider = \"discord\"\n", []int{2}},
+		{"allowed value declared as a split concatenation", oauthSvc, "package app\nconst discordProvider = \"disc\" + \"ord\"\n", []int{2}},
+		{"CommandSetChannel in another file", "internal/discord/other.go", "package discord\nconst CommandSetChannel = \"setchannel\"\n", []int{2}},
+		{"const in a function body", oauthSvc, "package app\nfunc f() {\n\tconst discordProvider = \"discord\"\n}\n", []int{3}},
+	}
+	for _, tc := range reported {
+		t.Run("reports "+tc.name, func(t *testing.T) {
+			got := scanSource(t, tc.path, tc.src)
+			var lines []int
+			for _, v := range got {
+				lines = append(lines, v.Pos.Line)
+				if v.Name == "" {
+					t.Errorf("violation without constant name: %+v", v)
+				}
+			}
+			if fmt.Sprint(lines) != fmt.Sprint(tc.lines) {
+				t.Fatalf("violations at lines %v, want %v", lines, tc.lines)
+			}
+		})
+	}
+
+	clean := []struct{ name, path, src string }{
+		{"the two provider declarations", oauthSvc, realDecls},
+		{"the provider declarations in a const block", oauthSvc, "package app\nconst (\n\tdiscordProvider = \"discord\"\n\tconcept2Provider = \"concept2\"\n)\n"},
+		{"the command declaration", commands, "package discord\nconst CommandSetChannel = \"setchannel\"\n"},
+		{"the command declaration in a const block", commands, "package discord\nconst (\n\tCommandSetChannel = \"setchannel\"\n)\n"},
+		{"a log string", "internal/http/handlers/discord_interactions.go", "package h\nvar m = \"setchannel permission denied\"\n"},
+		{"a near miss", "internal/app/x.go", "package app\nvar m = \"discords\"\n"},
+		{"a partial concatenation", "internal/app/x.go", "package app\nvar m = \"set\" + \"chan\"\n"},
+		{"constant references", "internal/app/x.go", "package app\nvar q = Q{Provider: discordProvider, N: concept2Provider}\n"},
+		{"the literals in a test file", "internal/app/x_test.go", "package app\nvar q = Q{Provider: \"discord\"}\nvar c = \"concept2\"\nvar s = \"setchannel\"\n"},
+	}
+	for _, tc := range clean {
+		t.Run("ignores "+tc.name, func(t *testing.T) {
+			if tc.path != "" && strings.HasSuffix(tc.path, "_test.go") {
+				// Test files are never handed to the scan: the walk drops them.
+				files, err := guardedGoFiles(fstest.MapFS{tc.path: {Data: []byte(tc.src)}})
+				if err != nil || len(files) != 0 {
+					t.Fatalf("guardedGoFiles = %v, %v; want no files", files, err)
+				}
+				return
+			}
+			if got := scanSource(t, tc.path, tc.src); len(got) != 0 {
+				t.Fatalf("unexpected violations: %+v", got)
 			}
 		})
 	}
