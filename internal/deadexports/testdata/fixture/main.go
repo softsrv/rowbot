@@ -1,0 +1,163 @@
+// Package main is the fixture module of the deadexports guard tests. Each
+// exported func and method is named for the case it stands for.
+package main
+
+import (
+	"io"
+	"net/http"
+)
+
+// registry is set by a package-level initializer: a use there is live.
+var registry = FromVarInit()
+
+func FromVarInit() int { return 1 }
+
+func main() {
+	LiveFromMain()
+	_ = registry
+
+	var c Counter
+	viaValue := c.ViaValue // a method value is a use
+	_ = viaValue
+
+	var s Speaker = Dog{}
+	s.Speak()
+
+	var w Walker = Puppy{}
+	w.Walk()
+
+	var p interface{ Ping() } = LiveInline{}
+	p.Ping()
+
+	var m Mixed = MixImpl{}
+	m.Called()
+
+	useInline(InlineDead{})
+	var _ PromoIface = PromoOuter{}
+	var _ io.Closer = (*Resource)(nil)
+	var _ io.ByteScanner = ScanOuter{}
+	var _ http.Handler = Router{}
+}
+
+func LiveFromMain() {}
+
+// ---- dead cases ----
+
+// ChainA is dead; ChainB has a use, but only inside the dead ChainA.
+func ChainA() { ChainB() }
+func ChainB() {}
+
+// SelfOnly is used only by itself.
+func SelfOnly() { SelfOnly() }
+
+// Used only by fixture_test.go.
+func TestOnlyFunc() {}
+
+type TestOnlyT struct{}
+
+func (TestOnlyT) TestOnlyMethod() {}
+
+// Resource implements io.Closer; Close is exempt, Extra is dead.
+type Resource struct{}
+
+func (*Resource) Close() error { return nil }
+func (*Resource) Extra()       {}
+
+// Mixed has one called and one uncalled method.
+type Mixed interface {
+	Called()
+	Uncalled()
+}
+type MixImpl struct{}
+
+func (MixImpl) Called()   {}
+func (MixImpl) Uncalled() {}
+
+// DeadIface's only call is inside the dead DeadCaller.
+type DeadIface interface{ Dead() }
+type DeadImpl struct{}
+
+func (DeadImpl) Dead()       {}
+func DeadCaller(d DeadIface) { d.Dead() }
+
+// PromoInner.Promo is promoted into PromoOuter, which implements PromoIface;
+// nobody calls PromoIface.Promo.
+type PromoIface interface{ Promo() }
+type PromoInner struct{}
+
+func (PromoInner) Promo() {}
+
+type PromoOuter struct{ PromoInner }
+
+// InlineDead.Hidden is reached only through an inline interface nobody calls.
+type InlineDead struct{}
+
+func (InlineDead) Hidden() {}
+
+func useInline(h interface{ Hidden() }) { _ = h }
+
+// WrongIs is named like an errors.Is hook but has the wrong signature.
+type WrongIs struct{}
+
+func (WrongIs) Is(x int) bool { return x > 0 }
+
+// ---- live and exempt cases ----
+
+type Counter struct{}
+
+func (Counter) ViaValue() {}
+
+type Speaker interface{ Speak() }
+type Dog struct{}
+
+func (Dog) Speak() {}
+
+// Base.Walk is promoted into Puppy and reached through a live Walker call.
+type Walker interface{ Walk() }
+type Base struct{}
+
+func (Base) Walk() {}
+
+type Puppy struct{ Base }
+
+type LiveInline struct{}
+
+func (LiveInline) Ping() {}
+
+// ErrType implements the universe error and the errors hooks; nothing calls
+// any of them.
+type ErrType struct{}
+
+func (ErrType) Error() string        { return "e" }
+func (ErrType) Is(target error) bool { return target == nil }
+func (ErrType) As(target any) bool   { return target == nil }
+func (ErrType) Unwrap() error        { return nil }
+
+type MultiErr struct{}
+
+func (MultiErr) Error() string   { return "m" }
+func (MultiErr) Unwrap() []error { return nil }
+
+type Named struct{}
+
+func (Named) String() string { return "n" }
+
+// ScanInner alone implements no out-of-module interface; ScanOuter completes
+// io.ByteScanner by promotion, which exempts ScanInner.UnreadByte.
+type ScanInner struct{}
+
+func (ScanInner) UnreadByte() error { return nil }
+
+type ScanOuter struct{ ScanInner }
+
+func (ScanOuter) ReadByte() (byte, error) { return 0, nil }
+
+// Router implements http.Handler, declared outside the module.
+type Router struct{}
+
+func (Router) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+// helper is unexported and never called, yet a use inside it counts as live.
+func helper() { UsedByUnexported() }
+
+func UsedByUnexported() {}
