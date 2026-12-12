@@ -1,4 +1,7 @@
-// Run explicitly: go test ./scripts/testdata/vulncheck -run '^TestVulncheck$'.
+// Offline unit fixture for make vulncheck; Go's ./... skips testdata, so make
+// test (and CI's check job through it) runs it explicitly:
+// go test ./scripts/testdata/vulncheck -run '^TestVulncheck$'.
+// It needs GNU timeout, as the recipe does, and skips on hosts without it.
 package vulncheck
 
 import (
@@ -14,6 +17,14 @@ import (
 )
 
 func TestVulncheck(t *testing.T) {
+	// The recipe uses GNU timeout's --verbose and --kill-after (claim 4.4 is
+	// scoped to hosts that have it); stock macOS does not. CI must not skip.
+	if out, err := exec.Command("timeout", "--version").Output(); err != nil || !strings.Contains(string(out), "GNU coreutils") {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("GNU timeout is required on CI and was not found on PATH: %v", err)
+		}
+		t.Skip("make vulncheck needs GNU timeout (coreutils), not found on PATH; skipping")
+	}
 	makefile, err := os.ReadFile("../../../Makefile")
 	if err != nil {
 		t.Fatal(err)

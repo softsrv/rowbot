@@ -1,5 +1,6 @@
-// Run explicitly: go test -v ./scripts/testdata/daisyui -run TestDaisyUI
-// This fixture lives under testdata so it does not add a CI gate to go test ./....
+// Offline unit fixture for make daisyui-install; Go's ./... skips testdata, so
+// make test (and CI's check job through it) runs it explicitly:
+// go test -v ./scripts/testdata/daisyui -run TestDaisyUI
 package daisyui
 
 import (
@@ -31,8 +32,9 @@ case "$asset" in daisyui.mjs|daisyui-theme.mjs) ;; *) exit 99 ;; esac
 stage=${out%/*}
 [ "${stage%/*}" = 'web/static/css' ]
 [ "$stage" != "$out" ] && [ "$out" = "$stage/$asset" ]
-[ "$(stat -c %a "$stage")" = 700 ]
 [ -d "$stage" ] && [ ! -L "$stage" ]
+# POSIX ls (not GNU stat -c) so stock macOS runs it too: owner rwx, no other bits.
+case "$(ls -ld "$stage")" in drwx------*) ;; *) exit 98 ;; esac
 printf '%s\n' "$asset" >> requests
 if [ "$asset" = "$FAIL_ASSET" ]; then
     case "$FAIL_MODE" in
