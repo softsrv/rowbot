@@ -360,24 +360,26 @@ var excludedDirs = []string{
 
 // skippedDirNames are directory names the walk never enters because what they
 // hold is not this module's own code: git's object store, and third-party trees
-// vendored for Go or for the CSS build. Nothing else is skipped: testdata
-// packages are module code (make test compiles them), and a directory holding
-// its own go.mod (a nested module) is still under internal/ or cmd/, so the
-// guard reads both like any other directory. A nested module's file that
-// imports a package the root module cannot resolve fails as not fully
-// evaluated, never as clean.
+// vendored for Go or for the CSS build. Nothing else is skipped silently:
+// testdata packages are module code (make test compiles them). A directory
+// holding its own go.mod (a nested module) is not read but refused: the guard
+// resolves imports and constants only in the root module, so it could give a
+// nested module's file a value its own build does not have. guardedGoFiles
+// returns each nested go.mod, and scanTree reports it as a violation.
 var skippedDirNames = map[string]bool{
 	".git":         true,
 	"node_modules": true,
 	"vendor":       true,
 }
 
-// guardedGoFiles returns the slash-separated paths of every non-test Go file in
-// the tree rooted at fsys, nested modules included, in walk order. It applies
-// only skippedDirNames; the guard's exclusions are isExcluded's.
-func guardedGoFiles(fsys fs.FS) ([]string, error) {
-	var out []string
-	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+// guardedGoFiles returns the slash-separated paths of every non-test Go file of
+// the root module in the tree rooted at fsys, in walk order, and the path of
+// every nested go.mod (any go.mod but the root's). A nested module's directory
+// is not entered: its files are never scanned against the root module's
+// imports. It applies only skippedDirNames; the guard's exclusions are
+// isExcluded's.
+func guardedGoFiles(fsys fs.FS) (files, nestedModules []string, err error) {
+	err = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -388,14 +390,19 @@ func guardedGoFiles(fsys fs.FS) ([]string, error) {
 			if skippedDirNames[d.Name()] {
 				return fs.SkipDir
 			}
+			mod := p + "/go.mod"
+			if _, statErr := fs.Stat(fsys, mod); statErr == nil {
+				nestedModules = append(nestedModules, mod)
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
-			out = append(out, p)
+			files = append(files, p)
 		}
 		return nil
 	})
-	return out, err
+	return files, nestedModules, err
 }
 
 // literalViolation is a guarded value spelled at Pos (Value, and the constant
@@ -587,19 +594,26 @@ func scanSources(t *testing.T, target string, srcs map[string]string) []literalV
 	return scanFile(fset, target, pkg[target], pkg, checkPackage(fset, pkg))
 }
 
+// nestedModuleViolation is the violation scanTree reports for a nested go.mod.
+const nestedModuleViolation = ": nested Go module is not checked by this guard (it resolves names only in the root module): join the root module or extend the guard"
+
 // scanTree walks fsys with guardedGoFiles, type-checks each package and
 // applies every rule to every file. It returns the files it visited and one
-// "rel:line: ..." line per violation, unsorted. The real-tree scan and the
-// scope fixtures share it, so a file the walk hands over is a file every rule
-// reads.
+// "rel:line: ..." line per violation, unsorted, plus one "path/go.mod: ..."
+// line per nested module, which is refused rather than scanned. The real-tree
+// scan and the scope fixtures share it, so a file the walk hands over is a
+// file every rule reads.
 func scanTree(t *testing.T, fsys fs.FS) (map[string]bool, []string) {
 	t.Helper()
-	files, err := guardedGoFiles(fsys)
+	files, nested, err := guardedGoFiles(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
 	visited := map[string]bool{}
 	var found []string
+	for _, mod := range nested {
+		found = append(found, mod+nestedModuleViolation)
+	}
 	fset := token.NewFileSet()
 	parsed := map[string]*ast.File{}
 	pkgs := map[string]map[string]*ast.File{} // directory + package name -> files
@@ -885,7 +899,7 @@ func TestProviderLiteralDetector(t *testing.T) {
 		t.Run("ignores "+tc.name, func(t *testing.T) {
 			if tc.path != "" && strings.HasSuffix(tc.path, "_test.go") {
 				// Test files are never handed to the scan: the walk drops them.
-				files, err := guardedGoFiles(fstest.MapFS{tc.path: {Data: []byte(tc.src)}})
+				files, _, err := guardedGoFiles(fstest.MapFS{tc.path: {Data: []byte(tc.src)}})
 				if err != nil || len(files) != 0 {
 					t.Fatalf("guardedGoFiles = %v, %v; want no files", files, err)
 				}
@@ -1005,7 +1019,7 @@ func TestGuardedGoFilesScope(t *testing.T) {
 		"tools/sub/main.go":                    {Data: []byte("package main\n")},
 		"tools/own.go":                         {Data: []byte("package tools\n")},
 	}
-	got, err := guardedGoFiles(fsys)
+	got, nested, err := guardedGoFiles(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1016,50 +1030,73 @@ func TestGuardedGoFilesScope(t *testing.T) {
 		"internal/oauth/discord.go",
 		"scripts/testdata/tailwind/helpers.go",
 		"tools/own.go",
-		"tools/sub/main.go",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("guardedGoFiles = %v, want %v", got, want)
 	}
+	if strings.Join(nested, ",") != "tools/sub/go.mod" {
+		t.Fatalf("nested modules = %v, want [tools/sub/go.mod]", nested)
+	}
 }
 
-// TestNestedModulesInScope proves a directory holding its own go.mod under
-// internal/ or cmd/ is read by every value rule (providers 4.4, cookies 1.2,
-// refresh contract 2.4): a forbidden spelling in a nested module fails the
-// scan like one in the root module.
-func TestNestedModulesInScope(t *testing.T) {
+// TestNestedModulesRefused proves a directory holding its own go.mod anywhere
+// the walk covers (under cmd/, internal/, cmd/mockc2/, deeper, or elsewhere) is
+// refused with exactly one violation naming that go.mod, and that none of its
+// files is scanned against the root module's imports: the guard resolves names
+// only in the root module, so a nested module with its own replace could
+// assemble a forbidden name the scan would miss (providers 4.4, cookies 1.2,
+// refresh contract 2.4 share the walk).
+func TestNestedModulesRefused(t *testing.T) {
+	// A file in the nested module that the root module's resolution would
+	// misjudge: its own build may see a different names package.
+	const nestedSrc = "package main\nimport \"" + modulePath + "/internal/http/names\"\nvar p = names.AccessTokenCookie + \"cord\"\nvar q = \"discord\"\nfunc main() { _, _ = p, q }\n"
 	cases := []struct {
-		name, dir, src string
-		want           []string
+		name string
+		dirs []string
 	}{
-		{"provider name in a nested command", "cmd/tool", "package main\nvar p = \"discord\"\nfunc main() { _ = p }\n", []string{`cmd/tool/main.go:2: literal "discord"`}},
-		{"split provider name in a nested command", "cmd/tool", "package main\nvar p = \"conc\" + \"ept2\"\nfunc main() { _ = p }\n", []string{`cmd/tool/main.go:2: literal "concept2"`}},
-		{"command name in a nested internal module", "internal/ext", "package main\nvar p = \"setchannel\"\nfunc main() { _ = p }\n", []string{`internal/ext/main.go:2: literal "setchannel"`}},
-		{"provider name in a nested module under cmd/mockc2", "cmd/mockc2/sub", "package main\nvar p = \"concept2\"\nfunc main() { _ = p }\n", []string{`cmd/mockc2/sub/main.go:2: literal "concept2"`}},
-		{"cookie name in a nested command", "cmd/tool", "package main\nvar p = \"refresh_token\"\nfunc main() { _ = p }\n", []string{`cmd/tool/main.go:2: literal "refresh_token"`}},
-		{"refresh route in a nested internal module", "internal/ext", "package main\nvar p = \"POST /auth/refresh\"\nfunc main() { _ = p }\n", []string{`internal/ext/main.go:2: literal "POST /auth/refresh"`}},
-		{"event name in a nested command", "cmd/tool", "package main\nvar p = \"token-\" + \"expired\"\nfunc main() { _ = p }\n", []string{`cmd/tool/main.go:2: literal "token-expired"`}},
+		{"nested module under cmd/", []string{"cmd/tool"}},
+		{"nested module under internal/", []string{"internal/ext"}},
+		{"nested module under cmd/mockc2", []string{"cmd/mockc2/sub"}},
+		{"deeper nested module under internal/", []string{"internal/a/b"}},
+		{"nested module outside internal/ and cmd/", []string{"tools/sub"}},
+		{"nested modules under cmd/ and internal/ together", []string{"cmd/tool", "internal/ext"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := fstest.MapFS{
-				"go.mod":                 {Data: []byte("module " + modulePath + "\n")},
-				tc.dir + "/go.mod":       {Data: []byte("module example.com/nested\n")},
-				tc.dir + "/main.go":      {Data: []byte(tc.src)},
-				tc.dir + "/main_test.go": {Data: []byte("package main\nvar q = \"discord\"\n")},
+				"go.mod":                {Data: []byte("module " + modulePath + "\n")},
+				"internal/root/root.go": {Data: []byte("package root\nvar n = 1\n")},
+			}
+			var want []string
+			for _, dir := range tc.dirs {
+				fsys[dir+"/go.mod"] = &fstest.MapFile{Data: []byte("module example.com/nested\nreplace " + modulePath + " => ./fork\n")}
+				fsys[dir+"/main.go"] = &fstest.MapFile{Data: []byte(nestedSrc)}
+				fsys[dir+"/main_test.go"] = &fstest.MapFile{Data: []byte("package main\nvar q = \"discord\"\n")}
+				want = append(want, dir+"/go.mod"+nestedModuleViolation)
 			}
 			visited, found := scanTree(t, fsys)
-			if !visited[tc.dir+"/main.go"] {
-				t.Fatalf("nested module file not visited: %v", visited)
+			if !visited["internal/root/root.go"] {
+				t.Fatalf("root module file not visited: %v", visited)
 			}
-			if len(found) != len(tc.want) {
-				t.Fatalf("violations = %q, want %d starting %q", found, len(tc.want), tc.want)
-			}
-			for i, w := range tc.want {
-				if !strings.HasPrefix(found[i], w) {
-					t.Fatalf("violation %d = %q, want prefix %q", i, found[i], w)
+			for _, dir := range tc.dirs {
+				if visited[dir+"/main.go"] {
+					t.Fatalf("nested module file %s/main.go was scanned against the root module", dir)
 				}
+			}
+			sort.Strings(found)
+			sort.Strings(want)
+			if strings.Join(found, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("violations = %q, want exactly %q", found, want)
 			}
 		})
 	}
+	t.Run("no nested module, no violation", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"go.mod":                {Data: []byte("module " + modulePath + "\n")},
+			"internal/root/root.go": {Data: []byte("package root\nvar n = 1\n")},
+		}
+		if _, found := scanTree(t, fsys); len(found) != 0 {
+			t.Fatalf("violations = %q, want none", found)
+		}
+	})
 }
