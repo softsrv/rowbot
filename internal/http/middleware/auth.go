@@ -14,6 +14,7 @@ import (
 
 	"github.com/softsrv/rowbot/internal/auth"
 	"github.com/softsrv/rowbot/internal/db"
+	"github.com/softsrv/rowbot/internal/http/names"
 )
 
 type userContextKey struct{}
@@ -54,7 +55,7 @@ func Authenticate(queries UserFetcher, jwtSecret string, secure bool) func(http.
 				if r.Header.Get("HX-Request") == "" {
 					// For full-page navigations, attempt a silent refresh instead of
 					// sending the user to /login — the refresh token may still be valid.
-					if _, cookieErr := r.Cookie("refresh_token"); cookieErr == nil {
+					if _, cookieErr := r.Cookie(names.RefreshTokenCookie); cookieErr == nil {
 						target := "/auth/silent-refresh?next=" + url.QueryEscape(r.URL.RequestURI())
 						http.Redirect(w, r, target, http.StatusFound)
 						return
@@ -115,7 +116,7 @@ func UserFromContext(ctx context.Context) (db.User, bool) {
 
 // extractToken reads the JWT from the access_token cookie or Authorization header.
 func extractToken(r *http.Request) string {
-	if cookie, err := r.Cookie("access_token"); err == nil && cookie.Value != "" {
+	if cookie, err := r.Cookie(names.AccessTokenCookie); err == nil && cookie.Value != "" {
 		return cookie.Value
 	}
 	if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
@@ -128,7 +129,7 @@ func extractToken(r *http.Request) string {
 func clearAuthCookies(w http.ResponseWriter, secure bool) {
 	epoch := time.Unix(0, 0)
 	http.SetCookie(w, &http.Cookie{
-		Name:     "access_token",
+		Name:     names.AccessTokenCookie,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
@@ -138,7 +139,7 @@ func clearAuthCookies(w http.ResponseWriter, secure bool) {
 		MaxAge:   -1,
 	})
 	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
+		Name:     names.RefreshTokenCookie,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,

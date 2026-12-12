@@ -66,6 +66,10 @@ func TestClearAuthCookiesPath(t *testing.T) {
 
 	cookies := rec.Result().Cookies()
 
+	if len(cookies) != 3 {
+		t.Errorf("got %d Set-Cookie headers, want exactly 3: %v", len(cookies), cookies)
+	}
+
 	if c := findCookie(cookies, "access_token", "/"); c == nil {
 		t.Error("expected access_token cookie at Path=/")
 	} else if c.Value != "" || c.MaxAge >= 0 {

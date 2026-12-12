@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/softsrv/rowbot/internal/app"
+	"github.com/softsrv/rowbot/internal/http/names"
 )
 
 // legacyRefreshTokenPath was refresh_token's cookie Path before it moved to
@@ -18,7 +19,7 @@ const legacyRefreshTokenPath = "/auth"
 
 func setTokenCookies(w http.ResponseWriter, result app.TokenResult, secure bool) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     "access_token",
+		Name:     names.AccessTokenCookie,
 		Value:    result.AccessToken,
 		Path:     "/",
 		HttpOnly: true,
@@ -27,7 +28,7 @@ func setTokenCookies(w http.ResponseWriter, result app.TokenResult, secure bool)
 		Expires:  result.AccessTokenExpiry,
 	})
 	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
+		Name:     names.RefreshTokenCookie,
 		Value:    result.RefreshToken,
 		Path:     "/",
 		HttpOnly: true,
@@ -42,7 +43,7 @@ func setTokenCookies(w http.ResponseWriter, result app.TokenResult, secure bool)
 func clearAuthCookies(w http.ResponseWriter, secure bool) {
 	epoch := time.Unix(0, 0)
 	http.SetCookie(w, &http.Cookie{
-		Name:     "access_token",
+		Name:     names.AccessTokenCookie,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
@@ -52,7 +53,7 @@ func clearAuthCookies(w http.ResponseWriter, secure bool) {
 		MaxAge:   -1,
 	})
 	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
+		Name:     names.RefreshTokenCookie,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
@@ -68,7 +69,7 @@ func clearAuthCookies(w http.ResponseWriter, secure bool) {
 // Safe to send unconditionally — browsers that never had one just ignore it.
 func clearLegacyRefreshTokenCookie(w http.ResponseWriter, secure bool) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
+		Name:     names.RefreshTokenCookie,
 		Value:    "",
 		Path:     legacyRefreshTokenPath,
 		HttpOnly: true,
@@ -90,7 +91,7 @@ func clearLegacyRefreshTokenCookie(w http.ResponseWriter, secure bool) {
 func refreshTokenCandidates(r *http.Request) []string {
 	var vals []string
 	for _, c := range r.Cookies() {
-		if c.Name == "refresh_token" && c.Value != "" {
+		if c.Name == names.RefreshTokenCookie && c.Value != "" {
 			vals = append(vals, c.Value)
 		}
 	}

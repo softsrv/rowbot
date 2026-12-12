@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/softsrv/rowbot/internal/http/names"
 )
 
 // entry holds the request count and the time the window expires.
@@ -105,7 +107,7 @@ func IPKeyFunc(trustedProxies int) func(*http.Request) string {
 
 // CookieRefreshTokenKeyFunc extracts the refresh token cookie as the rate-limit key.
 func CookieRefreshTokenKeyFunc(r *http.Request) string {
-	if c, err := r.Cookie("refresh_token"); err == nil {
+	if c, err := r.Cookie(names.RefreshTokenCookie); err == nil {
 		return "rt:" + c.Value[:min(len(c.Value), 16)] // use prefix only
 	}
 	// Fallback: key on the direct connection IP (no proxy trust needed here).

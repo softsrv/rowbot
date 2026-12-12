@@ -190,5 +190,16 @@ func TestAuthMiddleware(t *testing.T) {
 		if !clearedRefresh {
 			t.Error("expected refresh_token cookie to be cleared")
 		}
+		// Exactly the two Path=/ clears: this path deliberately does not send
+		// the legacy Path=/auth clear (handlers' clearAuthCookies does).
+		set := rr.Result().Cookies()
+		if len(set) != 2 {
+			t.Errorf("got %d Set-Cookie headers, want exactly 2: %v", len(set), set)
+		}
+		for _, c := range set {
+			if c.Path != "/" {
+				t.Errorf("cookie %q cleared at Path=%q, want only Path=/", c.Name, c.Path)
+			}
+		}
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/softsrv/rowbot/internal/auth"
 	"github.com/softsrv/rowbot/internal/db"
 	"github.com/softsrv/rowbot/internal/http/middleware"
+	"github.com/softsrv/rowbot/internal/http/names"
 )
 
 // userServicer defines the subset of app.UserService that SessionHandler requires.
@@ -86,7 +87,7 @@ func (h *SessionHandler) RevokeSession(w http.ResponseWriter, r *http.Request) {
 	// If the user just revoked their own current session, clear cookies and
 	// force a login. The JWT is still technically valid until it expires, but
 	// this prevents the browser from continuing to use a revoked session.
-	if cookie, cookieErr := r.Cookie("refresh_token"); cookieErr == nil {
+	if cookie, cookieErr := r.Cookie(names.RefreshTokenCookie); cookieErr == nil {
 		if auth.CompareTokenHash(cookie.Value, revoked.TokenHash) {
 			clearAuthCookies(w, h.secure)
 			w.Header().Set("HX-Redirect", "/dashboard")

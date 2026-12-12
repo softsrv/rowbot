@@ -11,6 +11,7 @@ import (
 	"github.com/softsrv/rowbot/internal/db"
 	"github.com/softsrv/rowbot/internal/http/handlers"
 	"github.com/softsrv/rowbot/internal/http/middleware"
+	"github.com/softsrv/rowbot/internal/http/names"
 	"github.com/softsrv/rowbot/web"
 )
 
@@ -132,7 +133,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 		// or malformed cookie should land on the landing page rather than
 		// bouncing through a protected route. Anonymous visitors see the
 		// marketing landing page instead of being redirected anywhere.
-		if cookie, err := r.Cookie("access_token"); err == nil && cookie.Value != "" {
+		if cookie, err := r.Cookie(names.AccessTokenCookie); err == nil && cookie.Value != "" {
 			if _, vErr := auth.ValidateAccessToken(cookie.Value, cfg.JWTSecret); vErr == nil {
 				http.Redirect(w, r, "/dashboard", http.StatusFound)
 				return
@@ -142,7 +143,7 @@ func NewRouter(ctx context.Context, cfg RouterConfig) http.Handler {
 		// page, mirror middleware.Authenticate's recovery path: a still-valid
 		// refresh_token means this is an expired session, not a genuinely
 		// anonymous visitor, so attempt a silent refresh first.
-		if _, err := r.Cookie("refresh_token"); err == nil {
+		if _, err := r.Cookie(names.RefreshTokenCookie); err == nil {
 			http.Redirect(w, r, "/auth/silent-refresh?next=/dashboard", http.StatusFound)
 			return
 		}
