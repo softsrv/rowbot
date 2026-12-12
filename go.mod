@@ -2,6 +2,8 @@ module github.com/softsrv/rowbot
 
 go 1.27
 
+toolchain go1.27.4
+
 require (
 	github.com/fogleman/gg v1.3.0
 	github.com/golang-jwt/jwt/v5 v5.3.1

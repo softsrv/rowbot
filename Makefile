@@ -2,12 +2,31 @@ APP_NAME         := rowbot
 BIN_DIR          := ./bin
 MODULE           := github.com/softsrv/rowbot
 COVERAGE_MIN     := 37.2
+DAISYUI_VERSION      := v5.7.4
+DAISYUI_SHA256       := 909c10413788d75efefecf5ef175cb1960c43125383bb0dcee613d95491b2339
+DAISYUI_THEME_SHA256 := 5c07cd4fb5be9dba7180cf83312d1dc7e3413bb492f82381834557a772c47b2a
+# Tailwind installers read these literal pins. Update all asset hashes with the release.
+TAILWIND_VERSION := v4.3.0
+TAILWIND_LINUX_X64_SHA256 := 73f0e5459054e5cfaa8ab6f3b940f3fbe0f13cc7fd83bc24e7c655033c203400
+TAILWIND_LINUX_ARM64_SHA256 := 8f48dcb72be3b351c10563c5329b4638ba8516820dc3b3a1609625a166e87cbd
+TAILWIND_LINUX_X64_MUSL_SHA256 := d861210e7c772e3b8a8b302d51bd4c8e2ab2e6f5dcb7545b16da6e9676c99079
+TAILWIND_LINUX_ARM64_MUSL_SHA256 := 9c106e815ce7ea99a65f91c13be2c51f00388dd3c0127c7a13a38f76cd1e26aa
+TAILWIND_MACOS_X64_SHA256 := 2ba252f770817091e6d0d12a84e0dd531bcc29aad1bfd9d976a3aff1a071b67a
+TAILWIND_MACOS_ARM64_SHA256 := 56b4bbc62dbdc4614a78930d9c6986423a2ec63e4e640144a59a5d95c914322e
+TAILWIND_INSTALL := sh scripts/install-tailwind-docker.sh local Makefile '$(BIN_DIR)/tailwind'
 # Mutation testing (make mutation-test). MUTATION_EFFICACY_MIN is a ratchet
 # that only goes up: measured 46.34% at 3d05d5c, and gremlins fails at
 # efficacy <= the bar, so the bar sits strictly below the measured value.
 GREMLINS_VERSION      := v0.6.0
 MUTATION_EFFICACY_MIN := 46
 MUTATION_EXCLUDE      := -E '^internal/db/' -E '^cmd/'
+AIR_VERSION := v1.63.0
+AIR := go run github.com/air-verse/air@$(AIR_VERSION)
+GOLANGCI_LINT_VERSION := v2.15.0
+# This Staticcheck build supports Go 1.27 export data.
+STATICCHECK_VERSION := v0.7.0-0.dev.0.20261009230814-452d5bb86b45
+GOVULNCHECK_VERSION := v1.7.0
+SQLC_VERSION := v1.31.1
 MIGRATE_VERSION := v4.20.1
 MIGRATE := go run -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@$(MIGRATE_VERSION)
 
@@ -17,7 +36,21 @@ export TEST_DATABASE_URL DATABASE_URL
 # Throwaway credentials, a non-5432 host port so it never collides with the
 # dev DATABASE_URL, and a *_test database name the guard accepts.
 TEST_DB_CONTAINER := rowbot-test-db
-TEST_DB_IMAGE     := postgres:16-alpine
+# CI owns the image pin. Read only the literal check.services.postgres.image
+# field, and fail closed if the workflow no longer has that shape.
+# Make before 4.3 (macOS ships 3.81) reads a literal hash inside a function
+# call as a comment, so function calls spell it $(HASH); scripts/postgres_pin_test.go
+# fails on a literal one.
+HASH := \#
+TEST_DB_IMAGE = $(or $(shell awk '\
+  /^[^[:space:]$(HASH)]/ { jobs = ($$0 == "jobs:"); check = services = postgres = 0 } \
+  jobs && /^  [^[:space:]$(HASH)]/ { check = ($$0 == "  check:"); services = postgres = 0 } \
+  check && /^    [^[:space:]$(HASH)]/ { services = ($$0 == "    services:"); postgres = 0 } \
+  services && /^      [^[:space:]$(HASH)]/ { postgres = ($$0 == "      postgres:") } \
+  postgres && /^        image[[:space:]]*:/ { \
+    count++; if (NF == 2 && $$1 == "image:" && $$2 ~ /^postgres:16\.[0-9]+-alpine[0-9]+\.[0-9]+@sha256:[0-9a-f]+$$/ && length($$2) - index($$2, "@sha256:") == 71) image = $$2 \
+  } \
+  END { if (count == 1 && image != "") print image }' .github/workflows/ci.yml),$(error test-db-up: expected one literal digest-pinned check.services.postgres.image in .github/workflows/ci.yml))
 TEST_DB_PORT      := 55432
 TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_test?sslmode=disable
 
@@ -26,15 +59,15 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 # test-integration migrates through go run at the pinned MIGRATE_VERSION, so
 # no install is needed; TEST_DATABASE_URL must name a disposable *_test
 # database (check-test-database-url refuses anything else, and refuses one
-# naming the same database as DATABASE_URL). The migrate-* targets keep the PATH binary:
-# `migrate` is a third-party CLI, not our code, so it can't load .env itself
+# naming the same database as DATABASE_URL). The migrate-* targets use the
+# same pinned CLI, which cannot load .env itself
 # — export DATABASE_URL in your shell first (e.g.
 # `set -a && source .env && set +a`) before running them.
 
-.PHONY: dev stop run build test test-integration test-db-migrate test-cover coverage-gate mutation-test fmt lint check \
+.PHONY: dev stop run build test test-integration test-db-migrate test-cover coverage-gate mutation-test gremlins-install fmt lint check vulncheck \
         check-test-database-url test-db-guard test-db-up test-db-down \
         test-integration-local \
-        daisyui-install tailwind tailwind-watch \
+        air daisyui-install tailwind-install tailwind tailwind-watch \
         migrate-up migrate-down migrate-create migrate-status check-database-url \
         sqlc-generate db-reset \
         docker-build docker-run prod release clean
@@ -53,9 +86,10 @@ TEST_DB_URL       := postgres://rowbot:rowbot@localhost:$(TEST_DB_PORT)/rowbot_t
 # lose the race and the server embeds a build with no app.css until some other
 # watched file change forces a rebuild.
 dev: tailwind
-	@trap 'kill 0' INT TERM; \
-	  air & \
-	  tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch & \
+	@tw="$$( $(TAILWIND_INSTALL) )" || exit 1; \
+	  trap 'kill 0' INT TERM; \
+	  $(AIR) & \
+	  "$$tw" -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch & \
 	  wait
 
 # Kill any stray dev processes left over from a previous session.
@@ -65,7 +99,7 @@ stop:
 	@pkill -f 'tailwindcss.*--watch' 2>/dev/null || true
 
 air:
-	air
+	$(AIR)
 
 run:
 	go run ./cmd/app
@@ -77,6 +111,8 @@ build:
 
 test:
 	go test ./...
+	# Go's ./... skips testdata; run these offline installer fixtures explicitly.
+	go test -count=1 ./scripts/testdata/daisyui ./scripts/testdata/tailwind ./scripts/testdata/vulncheck
 
 # Guard first (refuses anything but a *_test TEST_DATABASE_URL), then
 # migrations to the latest version, then the integration-tagged tests.
@@ -139,9 +175,7 @@ test-cover:
 # and so never fails the run (a config-file number is read correctly). A diff
 # with no in-scope mutants makes gremlins report 0% and exit 10; the recipe
 # turns that all-zero summary into a pass (NOT COVERED mutants still fail).
-# gremlins isn't part of the Go toolchain — install the version pinned in
-# GREMLINS_VERSION above once, e.g. for v0.6.0:
-#   go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+# Install the pinned Gremlins binary with make gremlins-install first.
 mutation-test:
 	@echo "==> gremlins mutation test (required efficacy above $(MUTATION_EFFICACY_MIN)%)"
 	@cfg="$$(mktemp)"; out="$$(mktemp)"; st="$$(mktemp)"; trap 'rm -f "$$cfg" "$$out" "$$st"' EXIT; \
@@ -158,6 +192,9 @@ mutation-test:
 	fi; \
 	exit $$status
 
+gremlins-install:
+	go install github.com/go-gremlins/gremlins/cmd/gremlins@$(GREMLINS_VERSION)
+
 coverage-gate:
 	go test -coverprofile=coverage.out ./...
 	@grep -v '^$(MODULE)/internal/db/' coverage.out > coverage.filtered.out
@@ -173,14 +210,12 @@ fmt:
 	gofmt -w .
 
 lint:
-	golangci-lint run
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
 
 # Fast local sanity check: fails on the first problem found rather than
 # collecting everything, so fix-and-rerun is quick. gofmt runs in check-only
 # mode (-l lists, never rewrites) — use `make fmt` to actually fix formatting.
-# staticcheck and govulncheck aren't part of the Go toolchain — install once:
-#   go install honnef.co/go/tools/cmd/staticcheck@latest
-#   go install golang.org/x/vuln/cmd/govulncheck@latest
+# Staticcheck runs at the version pinned above, locally and in CI.
 check:
 	@echo "==> go build"
 	go build ./...
@@ -194,27 +229,48 @@ check:
 	@echo "==> go vet"
 	go vet ./...
 	@echo "==> staticcheck"
-	staticcheck ./...
-	@echo "==> govulncheck"
-	govulncheck ./...
+	go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
 	@echo "all checks passed"
+
+# Separate from check: the live vulnerability database can change independently.
+# GNU timeout covers startup, tool download and scan, with 10s to shut down.
+vulncheck:
+	timeout --verbose --kill-after=10s 10m go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -db https://vuln.go.dev ./...
 
 ## ── CSS ──────────────────────────────────────────────────────────────────────
 
-# Download DaisyUI .mjs bundles next to app.css so the @plugin directive
-# can resolve them. Re-run this whenever you upgrade DaisyUI.
+# Download the pinned DaisyUI bundles next to app.css using curl and sha256sum.
+# To upgrade, bump DAISYUI_VERSION and both SHA-256 pins before running this target.
 daisyui-install:
-	curl -sLo web/static/css/daisyui.mjs \
-	  https://github.com/saadeghi/daisyui/releases/latest/download/daisyui.mjs
-	curl -sLo web/static/css/daisyui-theme.mjs \
-	  https://github.com/saadeghi/daisyui/releases/latest/download/daisyui-theme.mjs
-	@echo "DaisyUI bundles downloaded to web/static/css/"
+	@set -eu; \
+	dest=web/static/css; \
+	stage=$$(mktemp -d "$$dest/.daisyui.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	fetch() { \
+		asset=$$1; hash=$$2; \
+		curl -q -fsSL --connect-timeout 10 --max-time 60 --output "$$stage/$$asset" \
+		  "https://github.com/saadeghi/daisyui/releases/download/$(DAISYUI_VERSION)/$$asset" || { \
+			echo "DaisyUI: download failed for $$asset" >&2; exit 1; \
+		}; \
+		printf '%s  %s\n' "$$hash" "$$stage/$$asset" | sha256sum -c - || { \
+			echo "DaisyUI: checksum verification failed for $$asset" >&2; exit 1; \
+		}; \
+	}; \
+	fetch daisyui.mjs '$(DAISYUI_SHA256)'; \
+	fetch daisyui-theme.mjs '$(DAISYUI_THEME_SHA256)'; \
+	mv -f "$$stage/daisyui.mjs" "$$dest/daisyui.mjs"; \
+	mv -f "$$stage/daisyui-theme.mjs" "$$dest/daisyui-theme.mjs"; \
+	echo "DaisyUI bundles downloaded to $$dest/"
+
+tailwind-install:
+	@$(TAILWIND_INSTALL)
 
 tailwind:
-	tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --minify
+	@tw="$$( $(TAILWIND_INSTALL) )" && "$$tw" -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --minify
 
 tailwind-watch:
-	tailwindcss -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch
+	@tw="$$( $(TAILWIND_INSTALL) )" && "$$tw" -i ./web/static/css/app.css -o ./web/static/css/dist/app.css --watch
 
 ## ── Database ─────────────────────────────────────────────────────────────────
 
@@ -237,17 +293,17 @@ test-db-migrate: check-test-database-url
 	}
 
 migrate-up: check-database-url
-	migrate -path db/migrations -database "$(DATABASE_URL)" up
+	$(MIGRATE) -path db/migrations -database "$$DATABASE_URL" up
 
 migrate-down: check-database-url
-	migrate -path db/migrations -database "$(DATABASE_URL)" down 1
+	$(MIGRATE) -path db/migrations -database "$$DATABASE_URL" down 1
 
 migrate-create:
 	@test -n "$(NAME)" || (echo "Usage: make migrate-create NAME=<name>" && exit 1)
-	migrate create -ext sql -dir db/migrations -seq $(NAME)
+	$(MIGRATE) create -ext sql -dir db/migrations -seq $(NAME)
 
 migrate-status: check-database-url
-	migrate -path db/migrations -database "$(DATABASE_URL)" version
+	$(MIGRATE) -path db/migrations -database "$$DATABASE_URL" version
 
 check-database-url:
 	@test -n "$(DATABASE_URL)" || (echo "DATABASE_URL is not set — export it first, e.g.: set -a && source .env && set +a" && exit 1)
@@ -263,7 +319,7 @@ check-test-database-url:
 	@sh scripts/check-test-database-url.sh
 
 sqlc-generate:
-	sqlc generate -f db/sqlc.yaml
+	CGO_ENABLED=1 go run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) generate -f db/sqlc.yaml
 
 # Truncates every application table in DATABASE_URL, for wiping local dev
 # data clean. Refuses to run unless APP_ENV=development.

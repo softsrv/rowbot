@@ -1,26 +1,27 @@
 # ── Stage 1: Builder ─────────────────────────────────────────────────────────
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 
 WORKDIR /build
+ENV GOTOOLCHAIN=local
 
-# Download dependencies first (layer cache)
+# Check the bundled toolchain against go.mod before downloading dependencies.
 COPY go.mod go.sum ./
+RUN set -eu; \
+    expected="$(awk '$1 == "toolchain" { if (++n == 1 && $2 ~ /^go[0-9]+\.[0-9]+\.[0-9]+$/ && NF == 2) version = $2 } END { if (n == 1) print version }' go.mod)"; \
+    if [ -z "$expected" ]; then \
+      echo 'Docker Go version: go.mod must declare one exact toolchain patch' >&2; exit 1; \
+    fi; \
+    actual="$(go env GOVERSION)"; \
+    if [ "$actual" != "$expected" ]; then \
+      echo "Docker Go version: builder bundles $actual, but go.mod requires $expected" >&2; exit 1; \
+    fi
 RUN go mod download
 
 # Download Tailwind CSS standalone CLI (no Node/npm required)
-RUN apk add --no-cache curl libstdc++ && \
-    ARCH=$(uname -m) && \
-    if [ "$ARCH" = "aarch64" ]; then \
-        TW_ARCH="arm64-musl"; \
-        TW_HASH="9c106e815ce7ea99a65f91c13be2c51f00388dd3c0127c7a13a38f76cd1e26aa"; \
-    else \
-        TW_ARCH="x64-musl"; \
-        TW_HASH="d861210e7c772e3b8a8b302d51bd4c8e2ab2e6f5dcb7545b16da6e9676c99079"; \
-    fi && \
-    curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.0/tailwindcss-linux-${TW_ARCH}" \
-         -o /usr/local/bin/tailwindcss && \
-    echo "${TW_HASH}  /usr/local/bin/tailwindcss" | sha256sum -c && \
-    chmod +x /usr/local/bin/tailwindcss
+RUN apk add --no-cache curl=8.23.0-r0 libstdc++=15.2.0-r5
+COPY Makefile ./Makefile
+COPY scripts/install-tailwind-docker.sh ./scripts/install-tailwind-docker.sh
+RUN sh scripts/install-tailwind-docker.sh docker Makefile /usr/local/bin/tailwindcss
 
 # Build Tailwind CSS
 COPY web/static/css/app.css ./web/static/css/app.css
@@ -39,7 +40,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
       ./cmd/app
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
-FROM gcr.io/distroless/static:latest
+FROM gcr.io/distroless/static@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
 
 # APP_ENV controls JSON logging, secure cookies, and debug-detail suppression
 # (see cmd/app/main.go). Bakes a default into the image via --build-arg
