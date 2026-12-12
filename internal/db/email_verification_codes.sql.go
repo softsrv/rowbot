@@ -7,22 +7,7 @@ package db
 
 import (
 	"context"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgtype"
 )
-
-const countRecentVerificationCodesByUserID = `-- name: CountRecentVerificationCodesByUserID :one
-SELECT COUNT(*) FROM email_verification_codes
-WHERE user_id = $1 AND created_at > NOW() - INTERVAL '1 hour'
-`
-
-func (q *Queries) CountRecentVerificationCodesByUserID(ctx context.Context, userID uuid.UUID) (int64, error) {
-	row := q.db.QueryRow(ctx, countRecentVerificationCodesByUserID, userID)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
 
 const deleteStaleVerificationCodes = `-- name: DeleteStaleVerificationCodes :execrows
 DELETE FROM email_verification_codes
@@ -36,84 +21,4 @@ func (q *Queries) DeleteStaleVerificationCodes(ctx context.Context) (int64, erro
 		return 0, err
 	}
 	return result.RowsAffected(), nil
-}
-
-const getOldestRecentVerificationCode = `-- name: GetOldestRecentVerificationCode :one
-SELECT created_at FROM email_verification_codes
-WHERE user_id = $1 AND created_at > NOW() - INTERVAL '1 hour'
-ORDER BY created_at ASC
-LIMIT 1
-`
-
-func (q *Queries) GetOldestRecentVerificationCode(ctx context.Context, userID uuid.UUID) (pgtype.Timestamptz, error) {
-	row := q.db.QueryRow(ctx, getOldestRecentVerificationCode, userID)
-	var created_at pgtype.Timestamptz
-	err := row.Scan(&created_at)
-	return created_at, err
-}
-
-const getVerificationCodeByTokenHash = `-- name: GetVerificationCodeByTokenHash :one
-SELECT id, user_id, token_hash, expires_at, created_at, used_at FROM email_verification_codes
-WHERE token_hash = $1
-LIMIT 1
-`
-
-func (q *Queries) GetVerificationCodeByTokenHash(ctx context.Context, tokenHash string) (EmailVerificationCode, error) {
-	row := q.db.QueryRow(ctx, getVerificationCodeByTokenHash, tokenHash)
-	var i EmailVerificationCode
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.TokenHash,
-		&i.ExpiresAt,
-		&i.CreatedAt,
-		&i.UsedAt,
-	)
-	return i, err
-}
-
-const insertEmailVerificationCode = `-- name: InsertEmailVerificationCode :one
-INSERT INTO email_verification_codes (id, user_id, token_hash, expires_at, created_at)
-VALUES ($1, $2, $3, $4, NOW())
-RETURNING id, user_id, token_hash, expires_at, created_at, used_at
-`
-
-type InsertEmailVerificationCodeParams struct {
-	ID        uuid.UUID          `json:"id"`
-	UserID    uuid.UUID          `json:"user_id"`
-	TokenHash string             `json:"token_hash"`
-	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
-}
-
-func (q *Queries) InsertEmailVerificationCode(ctx context.Context, arg InsertEmailVerificationCodeParams) (EmailVerificationCode, error) {
-	row := q.db.QueryRow(ctx, insertEmailVerificationCode,
-		arg.ID,
-		arg.UserID,
-		arg.TokenHash,
-		arg.ExpiresAt,
-	)
-	var i EmailVerificationCode
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.TokenHash,
-		&i.ExpiresAt,
-		&i.CreatedAt,
-		&i.UsedAt,
-	)
-	return i, err
-}
-
-const markVerificationCodeUsed = `-- name: MarkVerificationCodeUsed :one
-UPDATE email_verification_codes
-SET used_at = NOW()
-WHERE id = $1 AND used_at IS NULL
-RETURNING id
-`
-
-func (q *Queries) MarkVerificationCodeUsed(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
-	row := q.db.QueryRow(ctx, markVerificationCodeUsed, id)
-	var id_2 uuid.UUID
-	err := row.Scan(&id_2)
-	return id_2, err
 }

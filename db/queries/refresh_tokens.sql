@@ -14,9 +14,6 @@ SELECT * FROM refresh_tokens WHERE id = $1 LIMIT 1;
 -- name: RevokeRefreshToken :exec
 UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = $1;
 
--- name: RevokeAllUserRefreshTokens :exec
-UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL;
-
 -- name: UpdateRefreshTokenLastUsed :exec
 UPDATE refresh_tokens SET last_used_at = NOW(), device_name = $2, ip_address = $3, user_agent = $4 WHERE id = $1;
 

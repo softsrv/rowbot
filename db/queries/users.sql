@@ -9,9 +9,6 @@ SELECT * FROM users WHERE id = $1 LIMIT 1;
 -- name: GetUserByEmail :one
 SELECT * FROM users WHERE email = $1 LIMIT 1;
 
--- name: SetEmailVerified :exec
-UPDATE users SET email_verified = true, updated_at = NOW() WHERE id = $1;
-
 -- name: DeleteUserByID :exec
 DELETE FROM users WHERE id = $1;
 

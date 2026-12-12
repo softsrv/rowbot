@@ -81,15 +81,6 @@ func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 	return i, err
 }
 
-const setEmailVerified = `-- name: SetEmailVerified :exec
-UPDATE users SET email_verified = true, updated_at = NOW() WHERE id = $1
-`
-
-func (q *Queries) SetEmailVerified(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, setEmailVerified, id)
-	return err
-}
-
 const setSetupProgress = `-- name: SetSetupProgress :exec
 UPDATE users SET setup_progress = $2, updated_at = NOW() WHERE id = $1
 `

@@ -9,8 +9,5 @@ SELECT * FROM oauth_identities WHERE provider = $1 AND provider_user_id = $2 LIM
 -- name: GetOAuthIdentityByUserAndProvider :one
 SELECT * FROM oauth_identities WHERE user_id = $1 AND provider = $2 LIMIT 1;
 
--- name: ListOAuthIdentitiesByUser :many
-SELECT * FROM oauth_identities WHERE user_id = $1 ORDER BY created_at;
-
 -- name: DeleteOAuthIdentity :exec
 DELETE FROM oauth_identities WHERE id = $1;

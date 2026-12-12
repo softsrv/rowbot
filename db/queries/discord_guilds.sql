@@ -8,6 +8,3 @@ RETURNING *;
 
 -- name: ListDiscordGuilds :many
 SELECT * FROM discord_guilds;
-
--- name: GetDiscordGuildByGuildID :one
-SELECT * FROM discord_guilds WHERE guild_id = $1 LIMIT 1;

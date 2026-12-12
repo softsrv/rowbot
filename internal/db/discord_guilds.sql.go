@@ -11,23 +11,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const getDiscordGuildByGuildID = `-- name: GetDiscordGuildByGuildID :one
-SELECT id, guild_id, guild_name, created_at, updated_at FROM discord_guilds WHERE guild_id = $1 LIMIT 1
-`
-
-func (q *Queries) GetDiscordGuildByGuildID(ctx context.Context, guildID string) (DiscordGuild, error) {
-	row := q.db.QueryRow(ctx, getDiscordGuildByGuildID, guildID)
-	var i DiscordGuild
-	err := row.Scan(
-		&i.ID,
-		&i.GuildID,
-		&i.GuildName,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
 const listDiscordGuilds = `-- name: ListDiscordGuilds :many
 SELECT id, guild_id, guild_name, created_at, updated_at FROM discord_guilds
 `

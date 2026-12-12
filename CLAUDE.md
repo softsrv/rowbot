@@ -81,7 +81,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 | Package | Purpose |
 |---|---|
 | `internal/app/` | `AuthService` and `UserService` — session lifecycle, Discord OAuth account provisioning |
-| `internal/auth/` | JWT issue/validate, token hashing (SHA-256), refresh/verification token generation |
+| `internal/auth/` | JWT issue/validate, token hashing (SHA-256), refresh token generation |
 | `internal/db/` | sqlc-generated repository code; never edit by hand — regenerate with `make sqlc-generate` |
 | `internal/http/` | Router wiring in `router.go`; handlers and middleware in sub-packages |
 | `internal/users/` | Email normalization |
