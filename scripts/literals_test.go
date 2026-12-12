@@ -3,8 +3,10 @@ package scripts_test
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path"
@@ -95,11 +97,11 @@ func constSpecs(gd *ast.GenDecl) []constSpec {
 
 // allowedConsts returns, for the file at rel, the positions of the literals
 // that are the value of an allowed top-level constant declaration and the
-// names of those constants. Only a single plain or raw string literal as the
-// value counts; a concatenation is never allowed.
-func allowedConsts(rel string, file *ast.File, allowed map[declKey]bool) (map[token.Pos]bool, map[string]bool) {
+// identifiers those constants are declared by. Only a single plain or raw
+// string literal as the value counts; a concatenation is never allowed.
+func allowedConsts(rel string, file *ast.File, allowed map[declKey]bool) (map[token.Pos]bool, []*ast.Ident) {
 	skip := map[token.Pos]bool{}
-	names := map[string]bool{}
+	var ids []*ast.Ident
 	for _, d := range file.Decls {
 		gd, ok := d.(*ast.GenDecl)
 		if !ok || gd.Tok != token.CONST {
@@ -108,114 +110,77 @@ func allowedConsts(rel string, file *ast.File, allowed map[declKey]bool) (map[to
 		for _, cs := range constSpecs(gd) {
 			if v, ok := stringLit(cs.Val); ok && allowed[declKey{rel, cs.Name.Name, v}] {
 				skip[cs.Val.Pos()] = true
-				names[cs.Name.Name] = true
+				ids = append(ids, cs.Name)
 			}
 		}
 	}
-	return skip, names
+	return skip, ids
 }
 
-// constEnv maps a constant's name to the expression that defines it.
-type constEnv map[string]ast.Expr
+// emptyImporter answers every import with an empty, complete package. The
+// guard type-checks one package at a time with the standard library's
+// go/types alone: constants of other packages (names.PathAuthRefresh) stay
+// unresolved, so a reference to one is opaque, which is what makes it legal.
+type emptyImporter struct{}
 
-// packageConstEnv collects the top-level constants of every file of one
-// package (rel path to file), except the allowed declarations: those are the
-// canonical constants, which stay opaque so that a reference to one is legal.
-func packageConstEnv(pkg map[string]*ast.File, allowed map[declKey]bool) constEnv {
-	env := constEnv{}
-	for rel, file := range pkg {
-		_, canonical := allowedConsts(rel, file, allowed)
-		for _, d := range file.Decls {
-			gd, ok := d.(*ast.GenDecl)
-			if !ok || gd.Tok != token.CONST {
-				continue
-			}
-			for _, cs := range constSpecs(gd) {
-				if cs.Name.Name != "_" && !canonical[cs.Name.Name] {
-					env[cs.Name.Name] = cs.Val
-				}
-			}
-		}
-	}
-	return env
+func (emptyImporter) Import(p string) (*types.Package, error) {
+	pkg := types.NewPackage(p, path.Base(p))
+	pkg.MarkComplete()
+	return pkg, nil
 }
 
-// declConstEnv adds the constants declared inside d (a function body or a
-// function literal in a package variable) to env.
-func declConstEnv(env constEnv, d ast.Decl) constEnv {
-	var local []constSpec
-	if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.CONST {
-		return env // top-level constants are already in env
+// checkPackage type-checks the files of one package so that every constant
+// declared in it, at top level or in a function at any nesting, has the
+// binding and value go/types gives it at each use. Errors (unresolved imports,
+// undefined fixture types) are expected and ignored: go/types still records
+// every constant value it can decide.
+func checkPackage(fset *token.FileSet, pkg map[string]*ast.File) *types.Info {
+	rels := make([]string, 0, len(pkg))
+	for rel := range pkg {
+		rels = append(rels, rel)
 	}
-	ast.Inspect(d, func(n ast.Node) bool {
-		if gd, ok := n.(*ast.GenDecl); ok && gd.Tok == token.CONST {
-			local = append(local, constSpecs(gd)...)
-		}
-		return true
-	})
-	if len(local) == 0 {
-		return env
+	sort.Strings(rels)
+	files := make([]*ast.File, 0, len(rels))
+	for _, rel := range rels {
+		files = append(files, pkg[rel])
 	}
-	out := constEnv{}
-	for k, v := range env {
-		out[k] = v
+	info := &types.Info{
+		Types: map[ast.Expr]types.TypeAndValue{},
+		Defs:  map[*ast.Ident]types.Object{},
+		Uses:  map[*ast.Ident]types.Object{},
 	}
-	for _, cs := range local {
-		if cs.Name.Name != "_" {
-			out[cs.Name.Name] = cs.Val
+	conf := types.Config{Importer: emptyImporter{}, Error: func(error) {}}
+	_, _ = conf.Check("guarded", fset, files, info)
+	return info
+}
+
+// canonicalConsts returns the objects of the allowed declarations in pkg:
+// the canonical constants, which stay opaque so that a reference to one is
+// legal.
+func canonicalConsts(pkg map[string]*ast.File, allowed map[declKey]bool, info *types.Info) map[types.Object]bool {
+	out := map[types.Object]bool{}
+	for rel, f := range pkg {
+		_, ids := allowedConsts(rel, f, allowed)
+		for _, id := range ids {
+			if obj := info.Defs[id]; obj != nil {
+				out[obj] = true
+			}
 		}
 	}
 	return out
 }
 
-// maxConstDepth bounds the constants followed through one another.
-const maxConstDepth = 16
-
-// constString evaluates e as a compile-time string expression: string
-// literals, parentheses, "+", string(...) and references to constants in env.
-func constString(e ast.Expr, env constEnv, depth int) (string, bool) {
-	var sb strings.Builder
-	for _, op := range flattenConcat(e, nil) {
-		v, ok := operandValue(op, env, depth)
-		if !ok {
-			return "", false
-		}
-		sb.WriteString(v)
-	}
-	return sb.String(), true
-}
-
-// operandValue evaluates one operand of a "+" chain.
-func operandValue(e ast.Expr, env constEnv, depth int) (string, bool) {
-	if depth > maxConstDepth {
-		return "", false
-	}
-	switch x := ast.Unparen(e).(type) {
-	case *ast.BasicLit:
-		return stringLit(x)
-	case *ast.Ident:
-		if def, ok := env[x.Name]; ok {
-			return constString(def, env, depth+1)
-		}
-	case *ast.CallExpr:
-		if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "string" && len(x.Args) == 1 {
-			return constString(x.Args[0], env, depth+1)
-		}
-	}
-	return "", false
-}
-
 // scanFile applies every rule to file, the module-relative path rel. pkg holds
-// every non-test file of file's package (rel path to file), file included, so
-// constants declared in a sibling file are known.
-func scanFile(fset *token.FileSet, rel string, file *ast.File, pkg map[string]*ast.File) []literalViolation {
+// every non-test file of file's package (rel path to file), file included, and
+// info is checkPackage's result over pkg.
+func scanFile(fset *token.FileSet, rel string, file *ast.File, pkg map[string]*ast.File, info *types.Info) []literalViolation {
 	var out []literalViolation
 	for _, r := range guardRules {
 		if r.excluded(rel) {
 			continue
 		}
 		skip, _ := allowedConsts(rel, file, r.allowed)
-		out = append(out, findGuardedLiterals(fset, file, r.values, skip, packageConstEnv(pkg, r.allowed))...)
+		out = append(out, findGuardedLiterals(fset, file, r.values, skip, info, canonicalConsts(pkg, r.allowed, info))...)
 	}
 	return out
 }
@@ -374,59 +339,72 @@ func flattenConcat(e ast.Expr, out []ast.Expr) []ast.Expr {
 	return append(out, e)
 }
 
-// findGuardedLiterals reports every compile-time string expression in file
-// whose value is a guarded value: a string literal (plain or raw-quoted), or
-// any contiguous run of operands of a "+" chain, however long the chain and
-// wherever it sits, where each operand is a literal, a parenthesised operand,
-// string(...) of one, or a reference to a constant of env or declared in the
-// enclosing function. Each run that spells a guarded value is reported once,
-// at its first operand. A lone reference to a constant is never reported (its
-// declaration is). Literals at a position in skip are never reported.
-func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string, skip map[token.Pos]bool, env constEnv) []literalViolation {
+// findGuardedLiterals reports, in file, two things, at most once per position:
+//   - every string literal (plain or raw-quoted) whose value is guarded. Every
+//     node of the file is visited, always: no fold ever stops the walk, so a
+//     literal inside a conversion, a call or a longer chain is still seen;
+//   - every contiguous run of two or more operands of a "+" chain whose
+//     constant values, as go/types decides them through info (so each name is
+//     resolved by its real binding, scope and shadowing included), spell a
+//     guarded value; it is reported at the run's first operand.
+//
+// An operand that uses a canonical constant is opaque, and a lone reference
+// to a constant is never reported (its declaration is). Literals at a
+// position in skip are never reported.
+func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string, skip map[token.Pos]bool, info *types.Info, canonical map[types.Object]bool) []literalViolation {
 	var out []literalViolation
-	for _, d := range file.Decls {
-		denv := declConstEnv(env, d)
-		var visit func(n ast.Node) bool
-		visit = func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.BinaryExpr:
-				if x.Op != token.ADD {
-					return true
+	seen := map[token.Pos]bool{}
+	report := func(at token.Pos, v, name string) {
+		if !seen[at] {
+			seen[at] = true
+			out = append(out, literalViolation{fset.Position(at), v, name})
+		}
+	}
+	value := func(e ast.Expr) (string, bool) {
+		opaque := false
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && canonical[info.Uses[id]] {
+				opaque = true
+			}
+			return !opaque
+		})
+		tv, ok := info.Types[e]
+		if opaque || !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
+			return "", false
+		}
+		return constant.StringVal(tv.Value), true
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.BasicLit:
+			if v, ok := stringLit(x); ok && !skip[x.Pos()] {
+				if name, hit := guardedName(guarded, v); hit {
+					report(x.Pos(), v, name)
 				}
-				ops := flattenConcat(x, nil)
-				for i := 0; i < len(ops); i++ {
-					if _, ok := operandValue(ops[i], denv, 0); !ok {
-						ast.Inspect(ops[i], visit)
-						continue
+			}
+		case *ast.BinaryExpr:
+			if x.Op != token.ADD {
+				break
+			}
+			ops := flattenConcat(x, nil)
+			for i := 0; i < len(ops); i++ {
+				acc := ""
+				for j := i; j < len(ops); j++ {
+					v, ok := value(ops[j])
+					if !ok {
+						break
 					}
-					acc := ""
-					for j := i; j < len(ops); j++ {
-						v, ok := operandValue(ops[j], denv, 0)
-						if !ok {
-							break
-						}
-						acc += v
-						if name, hit := guardedName(guarded, acc); hit {
-							if _, lit := stringLit(ops[i]); j > i || lit {
-								out = append(out, literalViolation{fset.Position(ops[i].Pos()), acc, name})
-							}
-							i = j
-							break
-						}
-					}
-				}
-				return false
-			case *ast.BasicLit:
-				if v, ok := stringLit(x); ok && !skip[x.Pos()] {
-					if name, hit := guardedName(guarded, v); hit {
-						out = append(out, literalViolation{fset.Position(x.Pos()), v, name})
+					acc += v
+					if name, hit := guardedName(guarded, acc); hit && j > i {
+						report(ops[i].Pos(), acc, name)
+						i = j
+						break
 					}
 				}
 			}
-			return true
 		}
-		ast.Inspect(d, visit)
-	}
+		return true
+	})
 	return out
 }
 
@@ -439,7 +417,8 @@ func scanSource(t *testing.T, name, src string) []literalViolation {
 	if err != nil {
 		t.Fatalf("parse %s: %v", name, err)
 	}
-	return scanFile(fset, name, f, map[string]*ast.File{name: f})
+	pkg := map[string]*ast.File{name: f}
+	return scanFile(fset, name, f, pkg, checkPackage(fset, pkg))
 }
 
 // scanSources parses srcs (file name to source, all one package) and returns
@@ -455,7 +434,7 @@ func scanSources(t *testing.T, target string, srcs map[string]string) []literalV
 		}
 		pkg[name] = f
 	}
-	return scanFile(fset, target, pkg[target], pkg)
+	return scanFile(fset, target, pkg[target], pkg, checkPackage(fset, pkg))
 }
 
 // TestNoSessionCookieNameLiterals scans the real tree under every value rule
@@ -489,8 +468,12 @@ func TestNoSessionCookieNameLiterals(t *testing.T) {
 		}
 		pkgs[key][rel] = f
 	}
+	infos := map[string]*types.Info{}
+	for key, pkg := range pkgs {
+		infos[key] = checkPackage(fset, pkg)
+	}
 	for _, rel := range files {
-		for _, v := range scanFile(fset, rel, parsed[rel], pkgs[pkgOf[rel]]) {
+		for _, v := range scanFile(fset, rel, parsed[rel], pkgs[pkgOf[rel]], infos[pkgOf[rel]]) {
 			found = append(found, rel+":"+strconv.Itoa(v.Pos.Line)+": literal "+strconv.Quote(v.Value)+" must be "+v.Name)
 		}
 	}
@@ -564,6 +547,13 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"string conversion of a named fragment", "package x\nconst p = \"access_\"\nvar n = string(p) + \"token\"\n", []int{3}},
 		{"fragment in a const block", "package x\nconst (\n\ta = \"refresh_\"\n)\nvar n = a + \"token\"\n", []int{5}},
 		{"refresh path inside a longer chain", "package x\nfunc f(s string) string { return s + \"/auth/refresh\" + \"?next=\" + s }\n", []int{2}},
+		{"guarded literal in a conversion inside a longer expression", "package x\nfunc f(query string) string { return string(\"/auth/refresh\") + query }\n", []int{2}},
+		{"guarded literal in a conversion inside a call in a chain", "package x\nfunc f(q string) string { return q + g(string(\"token-expired\")) + q }\n", []int{2}},
+		{"guarded literal in a nested conversion beside a constant", "package x\nconst s = \"?x\"\nfunc f(q string) string { return string(string(\"/auth/refresh\")) + s + q }\n", []int{3}},
+		{"outer local constant used after a shadowing inner block", "package x\nfunc refreshPath() string {\n\tconst p = \"/auth/\"\n\t{\n\t\tconst p = \"/other/\"\n\t\t_ = p\n\t}\n\treturn p + \"refresh\"\n}\n", []int{8}},
+		{"inner local constant used inside its block", "package x\nfunc f() string {\n\tconst p = \"/other/\"\n\t{\n\t\tconst p = \"/auth/\"\n\t\treturn p + \"refresh\"\n\t}\n}\n", []int{6}},
+		{"local constant shadowing a package constant", "package x\nconst p = \"/other/\"\nfunc f() string {\n\tconst p = \"/auth/\"\n\treturn p + \"refresh\"\n}\n", []int{5}},
+		{"local constants in two functions with one name", "package x\nfunc f() string {\n\tconst p = \"/auth/\"\n\treturn p + \"refresh\"\n}\nfunc g() string {\n\tconst p = \"/other/\"\n\treturn p + \"refresh\"\n}\n", []int{4}},
 	}
 	for _, tc := range reported {
 		t.Run("reports "+tc.name, func(t *testing.T) {
@@ -609,6 +599,9 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"named fragment with a variable", "package x\nconst pre = \"access_\"\nfunc f(s string) string { return pre + s }\n"},
 		{"lone constant reference", "package x\nconst a = \"session\"\nvar n = a\n"},
 		{"names constants", "package x\nimport \"github.com/softsrv/rowbot/internal/http/names\"\nvar p = \"POST \" + names.PathAuthRefresh\nvar e = names.EventTokenExpired\n"},
+		{"inner shadowing constant does not leak out of its block", "package x\nfunc f() string {\n\tconst p = \"/other/\"\n\t{\n\t\tconst p = \"/auth/\"\n\t\t_ = p\n\t}\n\treturn p + \"refresh\"\n}\n"},
+		{"local constant shadowing a guarded package fragment", "package x\nconst p = \"/auth/\"\nfunc f() string {\n\tconst p = \"/other/\"\n\treturn p + \"refresh\"\n}\n"},
+		{"a variable named like a constant fragment", "package x\nconst p = \"/auth/\"\nfunc f() string {\n\tp := \"/other/\"\n\treturn p + \"refresh\"\n}\n"},
 	}
 	for _, tc := range clean {
 		t.Run("ignores "+tc.name, func(t *testing.T) {
