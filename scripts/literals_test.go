@@ -61,60 +61,210 @@ var guardRules = []guardRule{
 	{values: providerValues, excluded: func(string) bool { return false }, allowed: allowedDecls},
 }
 
-// allowedLiterals returns the positions of the literals that are the value of
-// an allowed constant declaration in the file at rel. Only a single plain or
-// raw string literal as the value counts; a concatenation is never allowed.
-func allowedLiterals(rel string, file *ast.File, allowed map[declKey]bool) map[token.Pos]bool {
+// constSpec is one constant name with the expression that defines it.
+type constSpec struct {
+	Name *ast.Ident
+	Val  ast.Expr
+}
+
+// constSpecs lists the constants a const declaration defines. A spec with no
+// values repeats the previous spec's values, as Go does.
+func constSpecs(gd *ast.GenDecl) []constSpec {
+	var out []constSpec
+	var last []ast.Expr
+	for _, sp := range gd.Specs {
+		vs, ok := sp.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		vals := vs.Values
+		if len(vals) == 0 {
+			vals = last
+		} else {
+			last = vals
+		}
+		if len(vals) != len(vs.Names) {
+			continue
+		}
+		for i, n := range vs.Names {
+			out = append(out, constSpec{n, vals[i]})
+		}
+	}
+	return out
+}
+
+// allowedConsts returns, for the file at rel, the positions of the literals
+// that are the value of an allowed top-level constant declaration and the
+// names of those constants. Only a single plain or raw string literal as the
+// value counts; a concatenation is never allowed.
+func allowedConsts(rel string, file *ast.File, allowed map[declKey]bool) (map[token.Pos]bool, map[string]bool) {
 	skip := map[token.Pos]bool{}
+	names := map[string]bool{}
 	for _, d := range file.Decls {
 		gd, ok := d.(*ast.GenDecl)
 		if !ok || gd.Tok != token.CONST {
 			continue
 		}
-		for _, sp := range gd.Specs {
-			vs, ok := sp.(*ast.ValueSpec)
-			if !ok || len(vs.Names) != len(vs.Values) {
+		for _, cs := range constSpecs(gd) {
+			if v, ok := stringLit(cs.Val); ok && allowed[declKey{rel, cs.Name.Name, v}] {
+				skip[cs.Val.Pos()] = true
+				names[cs.Name.Name] = true
+			}
+		}
+	}
+	return skip, names
+}
+
+// constEnv maps a constant's name to the expression that defines it.
+type constEnv map[string]ast.Expr
+
+// packageConstEnv collects the top-level constants of every file of one
+// package (rel path to file), except the allowed declarations: those are the
+// canonical constants, which stay opaque so that a reference to one is legal.
+func packageConstEnv(pkg map[string]*ast.File, allowed map[declKey]bool) constEnv {
+	env := constEnv{}
+	for rel, file := range pkg {
+		_, canonical := allowedConsts(rel, file, allowed)
+		for _, d := range file.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
 				continue
 			}
-			for i, n := range vs.Names {
-				v, ok := stringLit(vs.Values[i])
-				if ok && allowed[declKey{rel, n.Name, v}] {
-					skip[vs.Values[i].Pos()] = true
+			for _, cs := range constSpecs(gd) {
+				if cs.Name.Name != "_" && !canonical[cs.Name.Name] {
+					env[cs.Name.Name] = cs.Val
 				}
 			}
 		}
 	}
-	return skip
+	return env
 }
 
-// scanFile applies every rule to file, the module-relative path rel.
-func scanFile(fset *token.FileSet, rel string, file *ast.File) []literalViolation {
+// declConstEnv adds the constants declared inside d (a function body or a
+// function literal in a package variable) to env.
+func declConstEnv(env constEnv, d ast.Decl) constEnv {
+	var local []constSpec
+	if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.CONST {
+		return env // top-level constants are already in env
+	}
+	ast.Inspect(d, func(n ast.Node) bool {
+		if gd, ok := n.(*ast.GenDecl); ok && gd.Tok == token.CONST {
+			local = append(local, constSpecs(gd)...)
+		}
+		return true
+	})
+	if len(local) == 0 {
+		return env
+	}
+	out := constEnv{}
+	for k, v := range env {
+		out[k] = v
+	}
+	for _, cs := range local {
+		if cs.Name.Name != "_" {
+			out[cs.Name.Name] = cs.Val
+		}
+	}
+	return out
+}
+
+// maxConstDepth bounds the constants followed through one another.
+const maxConstDepth = 16
+
+// constString evaluates e as a compile-time string expression: string
+// literals, parentheses, "+", string(...) and references to constants in env.
+func constString(e ast.Expr, env constEnv, depth int) (string, bool) {
+	var sb strings.Builder
+	for _, op := range flattenConcat(e, nil) {
+		v, ok := operandValue(op, env, depth)
+		if !ok {
+			return "", false
+		}
+		sb.WriteString(v)
+	}
+	return sb.String(), true
+}
+
+// operandValue evaluates one operand of a "+" chain.
+func operandValue(e ast.Expr, env constEnv, depth int) (string, bool) {
+	if depth > maxConstDepth {
+		return "", false
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.BasicLit:
+		return stringLit(x)
+	case *ast.Ident:
+		if def, ok := env[x.Name]; ok {
+			return constString(def, env, depth+1)
+		}
+	case *ast.CallExpr:
+		if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "string" && len(x.Args) == 1 {
+			return constString(x.Args[0], env, depth+1)
+		}
+	}
+	return "", false
+}
+
+// scanFile applies every rule to file, the module-relative path rel. pkg holds
+// every non-test file of file's package (rel path to file), file included, so
+// constants declared in a sibling file are known.
+func scanFile(fset *token.FileSet, rel string, file *ast.File, pkg map[string]*ast.File) []literalViolation {
 	var out []literalViolation
 	for _, r := range guardRules {
 		if r.excluded(rel) {
 			continue
 		}
-		out = append(out, findGuardedLiterals(fset, file, r.values, allowedLiterals(rel, file, r.allowed))...)
+		skip, _ := allowedConsts(rel, file, r.allowed)
+		out = append(out, findGuardedLiterals(fset, file, r.values, skip, packageConstEnv(pkg, r.allowed))...)
 	}
 	return out
 }
 
-// httpMethods are the methods a net/http mux pattern may put before its path
-// ("POST /auth/refresh"). A pattern is "[METHOD ][HOST]/PATH".
-var httpMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE"}
+// isToken reports whether s is an HTTP token, the grammar of a method name.
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// patternPath returns the path of s read as a net/http ServeMux pattern,
+// "[METHOD] [HOST]/[PATH]": a method is any token and is separated from the
+// rest by any run of spaces and tabs; the host is everything before the first
+// "/" and may not contain "{". ok is false when s is not a pattern.
+func patternPath(s string) (path string, ok bool) {
+	rest := s
+	if i := strings.IndexAny(s, " \t"); i >= 0 {
+		if method := s[:i]; method != "" && !isToken(method) {
+			return "", false
+		}
+		rest = strings.TrimLeft(s[i+1:], " \t")
+	}
+	i := strings.IndexByte(rest, '/')
+	if i < 0 || strings.ContainsAny(rest[:i], "{ \t") {
+		return "", false
+	}
+	return rest[i:], true
+}
 
 // guardedName returns the constant that owns v when v is a guarded value, or
-// is a guarded value after one leading HTTP method and a single space.
+// a ServeMux pattern whose path is a guarded value.
 func guardedName(guarded map[string]string, v string) (string, bool) {
 	if name, ok := guarded[v]; ok {
 		return name, true
 	}
-	for _, m := range httpMethods {
-		if rest, ok := strings.CutPrefix(v, m+" "); ok {
-			if name, ok := guarded[rest]; ok {
-				return name, true
-			}
-		}
+	if p, ok := patternPath(v); ok {
+		name, hit := guarded[p]
+		return name, hit
 	}
 	return "", false
 }
@@ -224,51 +374,59 @@ func flattenConcat(e ast.Expr, out []ast.Expr) []ast.Expr {
 	return append(out, e)
 }
 
-// findGuardedLiterals reports every string literal in file (plain, raw-quoted,
-// or any contiguous run of literal operands of a "+" chain, however long the
-// chain and wherever it sits) whose value is a guarded value. Each run that
-// spells a guarded value is reported once, at its first literal.
-// Literals at a position in skip are never reported.
-func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string, skip map[token.Pos]bool) []literalViolation {
+// findGuardedLiterals reports every compile-time string expression in file
+// whose value is a guarded value: a string literal (plain or raw-quoted), or
+// any contiguous run of operands of a "+" chain, however long the chain and
+// wherever it sits, where each operand is a literal, a parenthesised operand,
+// string(...) of one, or a reference to a constant of env or declared in the
+// enclosing function. Each run that spells a guarded value is reported once,
+// at its first operand. A lone reference to a constant is never reported (its
+// declaration is). Literals at a position in skip are never reported.
+func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string, skip map[token.Pos]bool, env constEnv) []literalViolation {
 	var out []literalViolation
-	var visit func(n ast.Node) bool
-	visit = func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.BinaryExpr:
-			if x.Op != token.ADD {
-				return true
-			}
-			ops := flattenConcat(x, nil)
-			for i := 0; i < len(ops); i++ {
-				if _, ok := stringLit(ops[i]); !ok {
-					ast.Inspect(ops[i], visit)
-					continue
+	for _, d := range file.Decls {
+		denv := declConstEnv(env, d)
+		var visit func(n ast.Node) bool
+		visit = func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BinaryExpr:
+				if x.Op != token.ADD {
+					return true
 				}
-				acc := ""
-				for j := i; j < len(ops); j++ {
-					v, ok := stringLit(ops[j])
-					if !ok {
-						break
+				ops := flattenConcat(x, nil)
+				for i := 0; i < len(ops); i++ {
+					if _, ok := operandValue(ops[i], denv, 0); !ok {
+						ast.Inspect(ops[i], visit)
+						continue
 					}
-					acc += v
-					if name, hit := guardedName(guarded, acc); hit {
-						out = append(out, literalViolation{fset.Position(ops[i].Pos()), acc, name})
-						i = j
-						break
+					acc := ""
+					for j := i; j < len(ops); j++ {
+						v, ok := operandValue(ops[j], denv, 0)
+						if !ok {
+							break
+						}
+						acc += v
+						if name, hit := guardedName(guarded, acc); hit {
+							if _, lit := stringLit(ops[i]); j > i || lit {
+								out = append(out, literalViolation{fset.Position(ops[i].Pos()), acc, name})
+							}
+							i = j
+							break
+						}
+					}
+				}
+				return false
+			case *ast.BasicLit:
+				if v, ok := stringLit(x); ok && !skip[x.Pos()] {
+					if name, hit := guardedName(guarded, v); hit {
+						out = append(out, literalViolation{fset.Position(x.Pos()), v, name})
 					}
 				}
 			}
-			return false
-		case *ast.BasicLit:
-			if v, ok := stringLit(x); ok && !skip[x.Pos()] {
-				if name, hit := guardedName(guarded, v); hit {
-					out = append(out, literalViolation{fset.Position(x.Pos()), v, name})
-				}
-			}
+			return true
 		}
-		return true
+		ast.Inspect(d, visit)
 	}
-	ast.Inspect(file, visit)
 	return out
 }
 
@@ -281,7 +439,23 @@ func scanSource(t *testing.T, name, src string) []literalViolation {
 	if err != nil {
 		t.Fatalf("parse %s: %v", name, err)
 	}
-	return scanFile(fset, name, f)
+	return scanFile(fset, name, f, map[string]*ast.File{name: f})
+}
+
+// scanSources parses srcs (file name to source, all one package) and returns
+// the violations of the file target under every rule.
+func scanSources(t *testing.T, target string, srcs map[string]string) []literalViolation {
+	t.Helper()
+	fset := token.NewFileSet()
+	pkg := map[string]*ast.File{}
+	for name, src := range srcs {
+		f, err := parser.ParseFile(fset, name, src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		pkg[name] = f
+	}
+	return scanFile(fset, target, pkg[target], pkg)
 }
 
 // TestNoSessionCookieNameLiterals scans the real tree under every value rule
@@ -297,14 +471,26 @@ func TestNoSessionCookieNameLiterals(t *testing.T) {
 	}
 	visited := map[string]bool{}
 	var found []string
+	fset := token.NewFileSet()
+	parsed := map[string]*ast.File{}
+	pkgs := map[string]map[string]*ast.File{} // directory + package name -> files
+	pkgOf := map[string]string{}
 	for _, rel := range files {
 		visited[rel] = true
-		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, v := range scanFile(fset, rel, f) {
+		parsed[rel] = f
+		key := path.Dir(rel) + "\x00" + f.Name.Name
+		pkgOf[rel] = key
+		if pkgs[key] == nil {
+			pkgs[key] = map[string]*ast.File{}
+		}
+		pkgs[key][rel] = f
+	}
+	for _, rel := range files {
+		for _, v := range scanFile(fset, rel, parsed[rel], pkgs[pkgOf[rel]]) {
 			found = append(found, rel+":"+strconv.Itoa(v.Pos.Line)+": literal "+strconv.Quote(v.Value)+" must be "+v.Name)
 		}
 	}
@@ -358,6 +544,25 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"split refresh path", "package x\nvar p = \"/auth/\" + \"refresh\"\n", []int{2}},
 		{"split method pattern", "package x\nvar p = \"POST \" + \"/auth/\" + \"refresh\"\n", []int{2}},
 		{"split event name", "package x\nvar e = \"token-\" + \"expired\"\n", []int{2}},
+		{"custom method PURGE", "package x\nfunc f(m M) { m.Handle(\"PURGE /auth/refresh\", h) }\n", []int{2}},
+		{"unregistered method FETCH", "package x\nvar p = \"FETCH /auth/refresh\"\n", []int{2}},
+		{"extra spaces after the method", "package x\nvar p = \"POST  /auth/refresh\"\n", []int{2}},
+		{"tab after the method", "package x\nvar p = \"POST\\t/auth/refresh\"\n", []int{2}},
+		{"mixed spaces and tabs", "package x\nvar p = \"POST \\t /auth/refresh\"\n", []int{2}},
+		{"host-qualified pattern", "package x\nvar p = \"example.com/auth/refresh\"\n", []int{2}},
+		{"host-qualified pattern with a method", "package x\nvar p = \"POST example.com/auth/refresh\"\n", []int{2}},
+		{"host-qualified pattern with a custom method and extra spaces", "package x\nvar p = \"PURGE   example.com/auth/refresh\"\n", []int{2}},
+		{"split custom method pattern", "package x\nvar p = \"PUR\" + \"GE  \" + \"/auth/\" + \"refresh\"\n", []int{2}},
+		{"method with no space is a host", "package x\nvar p = \"POST/auth/refresh\"\n", []int{2}},
+		{"named fragments spelling a cookie name", "package x\nconst pre = \"access_\"\nvar n = pre + \"token\"\n", []int{3}},
+		{"named fragments spelling the refresh path", "package x\nconst a = \"/auth/\"\nconst b = \"refresh\"\nvar p = a + b\n", []int{4}},
+		{"named fragments spelling a method pattern", "package x\nconst m = \"PURGE \"\nvar p = m + \"/auth/\" + \"refresh\"\n", []int{3}},
+		{"constant defined by a concatenation of constants", "package x\nconst a = \"token-\"\nconst full = a + \"expired\"\n", []int{3}},
+		{"constant chain through another constant", "package x\nconst a = \"refresh_\"\nconst b = a\nvar n = b + \"token\"\n", []int{4}},
+		{"local named fragment", "package x\nfunc f() string {\n\tconst p = \"access_\"\n\treturn p + \"token\"\n}\n", []int{4}},
+		{"parenthesised named fragment", "package x\nconst p = \"access_\"\nvar n = (p) + (\"to\" + \"ken\")\n", []int{3}},
+		{"string conversion of a named fragment", "package x\nconst p = \"access_\"\nvar n = string(p) + \"token\"\n", []int{3}},
+		{"fragment in a const block", "package x\nconst (\n\ta = \"refresh_\"\n)\nvar n = a + \"token\"\n", []int{5}},
 		{"refresh path inside a longer chain", "package x\nfunc f(s string) string { return s + \"/auth/refresh\" + \"?next=\" + s }\n", []int{2}},
 	}
 	for _, tc := range reported {
@@ -395,9 +600,14 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"auth prefix only", "package x\nvar p = \"/auth/\"\n"},
 		{"refresh path with a suffix", "package x\nvar p = \"/auth/refresh/x\"\n"},
 		{"silent refresh path", "package x\nvar p = \"/auth/silent-refresh\"\n"},
-		{"unknown method before the path", "package x\nvar p = \"FETCH /auth/refresh\"\n"},
-		{"method with no space", "package x\nvar p = \"POST/auth/refresh\"\n"},
-		{"method with two spaces", "package x\nvar p = \"POST  /auth/refresh\"\n"},
+		{"path inside prose", "package x\nvar p = \"see /auth/refresh now\"\n"},
+		{"prose before the path", "package x\nvar p = \"POST to /auth/refresh\"\n"},
+		{"host with a wildcard brace", "package x\nvar p = \"{x}/auth/refresh\"\n"},
+		{"method containing a separator", "package x\nvar p = \"PO(ST /auth/refresh\"\n"},
+		{"a URL with a scheme", "package x\nvar p = \"http://h/auth/refresh/x\"\n"},
+		{"named fragment spelling a near miss", "package x\nconst pre = \"access_\"\nvar n = pre + \"tokens\"\n"},
+		{"named fragment with a variable", "package x\nconst pre = \"access_\"\nfunc f(s string) string { return pre + s }\n"},
+		{"lone constant reference", "package x\nconst a = \"session\"\nvar n = a\n"},
 		{"names constants", "package x\nimport \"github.com/softsrv/rowbot/internal/http/names\"\nvar p = \"POST \" + names.PathAuthRefresh\nvar e = names.EventTokenExpired\n"},
 	}
 	for _, tc := range clean {
@@ -472,6 +682,11 @@ func TestProviderLiteralDetector(t *testing.T) {
 		{"allowed name declared as a var", oauthSvc, "package app\nvar discordProvider = \"discord\"\n", []int{2}},
 		{"allowed value declared as a split concatenation", oauthSvc, "package app\nconst discordProvider = \"disc\" + \"ord\"\n", []int{2}},
 		{"CommandSetChannel in another file", "internal/discord/other.go", "package discord\nconst CommandSetChannel = \"setchannel\"\n", []int{2}},
+		{"named fragment spelling discord", "internal/app/discord_service.go", "package app\nconst providerPrefix = \"dis\"\nvar q = Q{Provider: providerPrefix + \"cord\"}\n", []int{3}},
+		{"parenthesised named fragments spelling concept2", "internal/app/x.go", "package app\nconst a = \"conc\"\nconst b = \"ept\"\nvar p = (a + b) + \"2\"\n", []int{4}},
+		{"local named fragment spelling setchannel", "internal/http/handlers/x.go", "package h\nfunc f() string {\n\tconst p = \"set\"\n\treturn p + \"channel\"\n}\n", []int{4}},
+		{"named fragments spelling a provider under internal/oauth", "internal/oauth/x.go", "package oauth\nconst p = \"dis\"\nvar n = p + \"cord\"\n", []int{3}},
+		{"constant built from a fragment in the oauth_service file", oauthSvc, "package app\nconst p = \"dis\"\nconst other = p + \"cord\"\n", []int{3}},
 		{"const in a function body", oauthSvc, "package app\nfunc f() {\n\tconst discordProvider = \"discord\"\n}\n", []int{3}},
 	}
 	for _, tc := range reported {
@@ -498,6 +713,9 @@ func TestProviderLiteralDetector(t *testing.T) {
 		{"a log string", "internal/http/handlers/discord_interactions.go", "package h\nvar m = \"setchannel permission denied\"\n"},
 		{"a near miss", "internal/app/x.go", "package app\nvar m = \"discords\"\n"},
 		{"a partial concatenation", "internal/app/x.go", "package app\nvar m = \"set\" + \"chan\"\n"},
+		{"a plain reference to the canonical constant", "internal/app/discord_service.go", "package app\nvar q = Q{Provider: discordProvider}\n"},
+		{"the canonical constants joined with a literal", "internal/app/discord_service.go", "package app\nvar q = discordProvider + \":x\"\n"},
+		{"a fragment that is not a provider value", "internal/app/x.go", "package app\nconst p = \"dis\"\nvar n = p + \"tance\"\n"},
 		{"constant references", "internal/app/x.go", "package app\nvar q = Q{Provider: discordProvider, N: concept2Provider}\n"},
 		{"the literals in a test file", "internal/app/x_test.go", "package app\nvar q = Q{Provider: \"discord\"}\nvar c = \"concept2\"\nvar s = \"setchannel\"\n"},
 	}
@@ -515,6 +733,23 @@ func TestProviderLiteralDetector(t *testing.T) {
 				t.Fatalf("unexpected violations: %+v", got)
 			}
 		})
+	}
+}
+
+func TestConstantsAcrossPackageFiles(t *testing.T) {
+	const target = "internal/app/discord_service.go"
+	srcs := map[string]string{
+		target:                  "package app\nvar q = Q{Provider: providerPrefix + \"cord\"}\n",
+		"internal/app/other.go": "package app\nconst providerPrefix = \"dis\"\n",
+	}
+	got := scanSources(t, target, srcs)
+	if len(got) != 1 || got[0].Pos.Line != 2 || got[0].Value != "discord" {
+		t.Fatalf("violations = %+v, want one \"discord\" at line 2", got)
+	}
+	// The same fragment declared in another package is not in scope.
+	srcs["internal/app/other.go"] = "package app\nconst other = \"x\"\n"
+	if got := scanSources(t, target, srcs); len(got) != 0 {
+		t.Fatalf("unexpected violations: %+v", got)
 	}
 }
 

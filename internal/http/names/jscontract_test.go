@@ -50,10 +50,74 @@ type jsCall struct {
 	want    string
 	value   string
 	literal bool
-	line    int
+	// post is false only for a fetch whose options do not set method: 'POST'.
+	post bool
+	line int
 }
 
-func (c jsCall) ok() bool { return c.literal && c.value == c.want }
+func (c jsCall) ok() bool { return c.literal && c.value == c.want && c.post }
+
+// postMethod matches a method: 'POST' (or "POST") property. The router
+// registers the refresh route for POST only, so a fetch that omits it (a GET)
+// or names another method never reaches the handler.
+var postMethod = regexp.MustCompile(`(?:^|[^\w$.])method\s*:\s*(?:'POST'|"POST")`)
+
+// fetchOptions returns the text after a fetch call's first argument up to the
+// call's closing parenthesis: the options object, or "" when there is none.
+func fetchOptions(src string, from int) string {
+	depth := 0
+	for i := from; i < len(src); i++ {
+		switch src[i] {
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			if depth == 0 {
+				return src[from:i]
+			}
+			depth--
+		}
+	}
+	return src[from:]
+}
+
+// stripJSComments blanks every // and /* */ comment in src, keeping newlines
+// so line numbers hold and leaving string and template literals untouched, so
+// a call that is commented out is not a call.
+func stripJSComments(src string) string {
+	out := []byte(src)
+	var quote byte
+	for i := 0; i < len(out); i++ {
+		c := out[i]
+		switch {
+		case quote != 0:
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+		case c == '/' && i+1 < len(out) && out[i+1] == '/':
+			for ; i < len(out) && out[i] != '\n'; i++ {
+				out[i] = ' '
+			}
+			i--
+		case c == '/' && i+1 < len(out) && out[i+1] == '*':
+			j := i + 2
+			for j+1 < len(out) && !(out[j] == '*' && out[j+1] == '/') {
+				j++
+			}
+			end := min(j+2, len(out))
+			for k := i; k < end; k++ {
+				if out[k] != '\n' {
+					out[k] = ' '
+				}
+			}
+			i = end - 1
+		}
+	}
+	return string(out)
+}
 
 // parseStringLiteral reads a single- or double-quoted literal without escapes
 // at src[i:], and requires it to be the whole argument: what follows must end
@@ -82,8 +146,9 @@ func parseStringLiteral(src string, i int) (string, bool) {
 	return src[i+1 : j], true
 }
 
-// scanJS finds every occurrence of the three shapes in src.
+// scanJS finds every occurrence of the three shapes in src, comments aside.
 func scanJS(src string) []jsCall {
+	src = stripJSComments(src)
 	var calls []jsCall
 	for _, s := range jsShapes {
 		for _, m := range s.re.FindAllStringIndex(src, -1) {
@@ -92,8 +157,12 @@ func scanJS(src string) []jsCall {
 				continue // "href == x" is a comparison, not an assignment
 			}
 			val, ok := parseStringLiteral(src, end)
+			post := true
+			if s.name == "fetch" && ok {
+				post = postMethod.MatchString(fetchOptions(src, end+len(val)+2))
+			}
 			calls = append(calls, jsCall{
-				shape: s.name, want: s.want, value: val, literal: ok,
+				shape: s.name, want: s.want, value: val, literal: ok, post: post,
 				line: strings.Count(src[:end], "\n") + 1,
 			})
 		}
@@ -110,6 +179,8 @@ func problems(file string, calls []jsCall) []string {
 			out = append(out, fmt.Sprintf("%s:%d: %s argument is not a plain string literal; it must be %q", file, c.line, c.shape, c.want))
 		case c.value != c.want:
 			out = append(out, fmt.Sprintf("%s:%d: %s uses %q; it must be %q (names constant)", file, c.line, c.shape, c.value, c.want))
+		case !c.post:
+			out = append(out, fmt.Sprintf("%s:%d: %s %q must set method: 'POST'; the router registers it for POST only", file, c.line, c.shape, c.value))
 		}
 	}
 	return out
@@ -220,6 +291,15 @@ func TestJSScanDetectsDrift(t *testing.T) {
 		want int // number of problems
 	}{
 		{"real shapes are accepted", goodJS, 0},
+		{"refresh fetched with GET (no options)", `fetch('/auth/refresh')`, 1},
+		{"refresh fetched with an explicit GET", `fetch('/auth/refresh', { method: 'GET' })`, 1},
+		{"refresh fetched with another method", `fetch('/auth/refresh', {method:"PUT"})`, 1},
+		{"POST on another property is not the method", `fetch('/auth/refresh', { headers: { x: 'method: POST' }, mode: 'POST' })`, 1},
+		{"refresh fetched with POST, double quotes", `fetch('/auth/refresh', {method:"POST"})`, 0},
+		{"commented-out bad fetch is ignored", "// fetch('/other')\n/* window.location.href = '/x'; */\n" + goodJS, 0},
+		{"commented-out GET refresh is ignored", "// fetch('/auth/refresh')\n" + goodJS, 0},
+		{"trailing comment after a call is ignored", "fetch('/auth/refresh', { method: 'POST' }); // fetch('/other')", 0},
+		{"URL with slashes in a string is not a comment", "var u = 'http://x'; fetch('/other')", 1},
 		{"fetch path typo", `fetch('/auth/refreshh', {method:'POST'});`, 1},
 		{"second fetch to another path", goodJS + "\nfetch('/other');\n", 1},
 		{"fetch with spaces before the paren", `fetch ( '/other' )`, 1},
@@ -250,16 +330,31 @@ func TestJSScanDetectsDrift(t *testing.T) {
 	}
 }
 
+func TestJSScanCommentsDoNotCount(t *testing.T) {
+	// A commented-out call must not satisfy a required shape.
+	src := "// document.body.addEventListener('token-expired', f);\n" +
+		"/* fetch('/auth/refresh', { method: 'POST' }); */\n" +
+		"// window.location.href = '/dashboard';\n"
+	if got := missingShapes(scanJS(src)); len(got) != 3 {
+		t.Errorf("got %d missing %v, want all 3 shapes missing", len(got), got)
+	}
+	// A GET refresh does not satisfy the fetch shape either.
+	src = "document.body.addEventListener('token-expired', f); fetch('/auth/refresh'); window.location.href = '/dashboard';"
+	if got := missingShapes(scanJS(src)); len(got) != 1 {
+		t.Errorf("GET refresh: got %d missing %v, want 1", len(got), got)
+	}
+}
+
 func TestJSScanRequiresEachShape(t *testing.T) {
 	if got := missingShapes(scanJS(goodJS)); len(got) != 0 {
 		t.Errorf("good source reported missing: %v", got)
 	}
 	for name, src := range map[string]string{
-		"no listener":        "fetch('/auth/refresh'); window.location.href = '/dashboard';",
+		"no listener":        "fetch('/auth/refresh', {method:'POST'}); window.location.href = '/dashboard';",
 		"no fetch":           "document.body.addEventListener('token-expired', f); window.location.href = '/dashboard';",
-		"no redirect":        "document.body.addEventListener('token-expired', f); fetch('/auth/refresh');",
-		"listener renamed":   "document.body.addEventListener('expired', f); fetch('/auth/refresh'); window.location.href = '/dashboard';",
-		"listener on window": "window.addEventListener('token-expired', f); fetch('/auth/refresh'); window.location.href = '/dashboard';",
+		"no redirect":        "document.body.addEventListener('token-expired', f); fetch('/auth/refresh', {method:'POST'});",
+		"listener renamed":   "document.body.addEventListener('expired', f); fetch('/auth/refresh', {method:'POST'}); window.location.href = '/dashboard';",
+		"listener on window": "window.addEventListener('token-expired', f); fetch('/auth/refresh', {method:'POST'}); window.location.href = '/dashboard';",
 	} {
 		if got := missingShapes(scanJS(src)); len(got) != 1 {
 			t.Errorf("%s: got %d missing %v, want exactly 1", name, len(got), got)
