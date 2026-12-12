@@ -115,6 +115,43 @@ func TestRegisterCommands(t *testing.T) {
 	}
 }
 
+func TestRegisterCommands_SetChannelName(t *testing.T) {
+	if CommandSetChannel != "setchannel" {
+		t.Fatalf("CommandSetChannel: got %q, want %q", CommandSetChannel, "setchannel")
+	}
+
+	var gotBody []ApplicationCommand
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		if err := json.Unmarshal(raw, &gotBody); err != nil {
+			t.Errorf("unmarshal request body: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	origBase := discordAPIBase
+	discordAPIBase = srv.URL
+	defer func() { discordAPIBase = origBase }()
+
+	if err := RegisterCommands(context.Background(), srv.Client(), "tok", "appid", Commands); err != nil {
+		t.Fatalf("RegisterCommands: %v", err)
+	}
+
+	count := 0
+	for _, c := range gotBody {
+		if c.Name == "setchannel" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("PUT body has %d commands named %q, want exactly 1 (body: %+v)", count, "setchannel", gotBody)
+	}
+}
+
 func TestRegisterCommands_NilClientUsesDefault(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
