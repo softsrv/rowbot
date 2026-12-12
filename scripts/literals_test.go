@@ -5,11 +5,14 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/softsrv/rowbot/internal/http/names"
 )
@@ -33,12 +36,45 @@ var excludedDirs = []string{
 	"cmd/mockc2/",
 }
 
-// skippedDirNames are directory names the walk never enters.
+// skippedDirNames are directory names the walk never enters because what they
+// hold is not this module's own code: git's object store, and third-party trees
+// vendored for Go or for the CSS build. A directory holding its own go.mod is a
+// separate module and is skipped too (see guardedGoFiles). Nothing else is
+// skipped: testdata packages are module code (make test compiles them), so the
+// guard reads them like any other directory.
 var skippedDirNames = map[string]bool{
-	"testdata":     true,
 	".git":         true,
 	"node_modules": true,
 	"vendor":       true,
+}
+
+// guardedGoFiles returns the slash-separated paths of every non-test Go file in
+// the module rooted at fsys, in walk order. It applies only skippedDirNames and
+// nested-module pruning; the guard's exclusions are isExcluded's.
+func guardedGoFiles(fsys fs.FS) ([]string, error) {
+	var out []string
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p == "." {
+				return nil
+			}
+			if skippedDirNames[d.Name()] {
+				return fs.SkipDir
+			}
+			if _, err := fs.Stat(fsys, path.Join(p, "go.mod")); err == nil {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+			out = append(out, p)
+		}
+		return nil
+	})
+	return out, err
 }
 
 type literalViolation struct {
@@ -63,57 +99,80 @@ func isExcluded(rel string) bool {
 	return false
 }
 
-// foldStringLiterals returns the value of an expression made only of string
-// literals joined by "+" (parentheses allowed).
-func foldStringLiterals(e ast.Expr) (string, bool) {
-	switch x := e.(type) {
-	case *ast.BasicLit:
-		if x.Kind != token.STRING {
-			return "", false
-		}
-		v, err := strconv.Unquote(x.Value)
-		return v, err == nil
-	case *ast.ParenExpr:
-		return foldStringLiterals(x.X)
-	case *ast.BinaryExpr:
-		if x.Op != token.ADD {
-			return "", false
-		}
-		l, ok := foldStringLiterals(x.X)
-		if !ok {
-			return "", false
-		}
-		r, ok := foldStringLiterals(x.Y)
-		if !ok {
-			return "", false
-		}
-		return l + r, true
+// stringLit returns the value of a string literal (plain or raw-quoted).
+func stringLit(e ast.Expr) (string, bool) {
+	x, ok := e.(*ast.BasicLit)
+	if !ok || x.Kind != token.STRING {
+		return "", false
 	}
-	return "", false
+	v, err := strconv.Unquote(x.Value)
+	return v, err == nil
+}
+
+// flattenConcat appends the operands of a "+" chain in source order, looking
+// through parentheses and nested "+" (string concatenation is associative, so
+// ("a"+"b")+"c" and "a"+("b"+"c") spell the same operand list).
+func flattenConcat(e ast.Expr, out []ast.Expr) []ast.Expr {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		if _, ok := ast.Unparen(x).(*ast.BinaryExpr); ok {
+			return flattenConcat(ast.Unparen(x), out)
+		}
+		if _, ok := stringLit(ast.Unparen(x)); ok {
+			return append(out, ast.Unparen(x))
+		}
+	case *ast.BinaryExpr:
+		if x.Op == token.ADD {
+			return flattenConcat(x.Y, flattenConcat(x.X, out))
+		}
+	}
+	return append(out, e)
 }
 
 // findGuardedLiterals reports every string literal in file (plain, raw-quoted,
-// or a concatenation of literals) whose value is a guarded value.
+// or any contiguous run of literal operands of a "+" chain, however long the
+// chain and wherever it sits) whose value is a guarded value. Each run that
+// spells a guarded value is reported once, at its first literal.
 func findGuardedLiterals(fset *token.FileSet, file *ast.File, guarded map[string]string) []literalViolation {
 	var out []literalViolation
-	ast.Inspect(file, func(n ast.Node) bool {
+	var visit func(n ast.Node) bool
+	visit = func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.BinaryExpr:
-			if v, ok := foldStringLiterals(x); ok {
-				if name, hit := guarded[v]; hit {
-					out = append(out, literalViolation{fset.Position(x.Pos()), v, name})
-				}
-				return false
+			if x.Op != token.ADD {
+				return true
 			}
+			ops := flattenConcat(x, nil)
+			for i := 0; i < len(ops); i++ {
+				if _, ok := stringLit(ops[i]); !ok {
+					ast.Inspect(ops[i], visit)
+					continue
+				}
+				acc := ""
+				for j := i; j < len(ops); j++ {
+					v, ok := stringLit(ops[j])
+					if !ok {
+						break
+					}
+					acc += v
+					if name, hit := guarded[acc]; hit {
+						out = append(out, literalViolation{fset.Position(ops[i].Pos()), acc, name})
+						i = j
+						break
+					}
+				}
+			}
+			return false
 		case *ast.BasicLit:
-			if v, ok := foldStringLiterals(x); ok {
+			if v, ok := stringLit(x); ok {
 				if name, hit := guarded[v]; hit {
 					out = append(out, literalViolation{fset.Position(x.Pos()), v, name})
 				}
 			}
 		}
 		return true
-	})
+	}
+	ast.Inspect(file, visit)
 	return out
 }
 
@@ -137,42 +196,25 @@ func TestNoSessionCookieNameLiterals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	files, err := guardedGoFiles(os.DirFS(root))
+	if err != nil {
+		t.Fatal(err)
+	}
 	visited := map[string]bool{}
 	var found []string
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if path != root && skippedDirNames[d.Name()] {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
+	for _, rel := range files {
 		visited[rel] = true
 		if isExcluded(rel) {
-			return nil
+			continue
 		}
 		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, nil, 0)
+		f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, 0)
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
 		for _, v := range findGuardedLiterals(fset, f, guardedValues) {
 			found = append(found, rel+":"+strconv.Itoa(v.Pos.Line)+": literal "+strconv.Quote(v.Value)+" must be "+v.Name)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 	for _, dir := range []string{"internal/http/", "internal/http/handlers/", "internal/http/middleware/"} {
 		seen := false
@@ -209,6 +251,13 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"parenthesised concatenation", "package x\nvar n = (\"refresh\" + \"_token\")\n", []int{2}},
 		{"escaped literal", "package x\nvar n = \"access\\x5ftoken\"\n", []int{2}},
 		{"two in one file", "package x\nvar a = \"access_token\"\nvar b = \"refresh_token\"\n", []int{2, 3}},
+		{"guarded literal inside a longer concatenation", "package x\nvar n = \"refresh_token\" + \": missing\"\n", []int{2}},
+		{"guarded literal after a prefix", "package x\nvar n = \"cookie \" + \"access_token\"\n", []int{2}},
+		{"guarded sub-concatenation inside a longer one", "package x\nvar n = (\"refresh_\" + \"token\") + \": missing\"\n", []int{2}},
+		{"guarded run in the middle of a left-associative chain", "package x\nvar n = \"x\" + \"access_\" + \"token\" + \"y\"\n", []int{2}},
+		{"guarded literal beside a variable", "package x\nfunc f(s string) string { return s + \"refresh_token\" + s }\n", []int{2}},
+		{"guarded literal in a call inside a concatenation", "package x\nfunc f(r R) string { return \"a\" + r.Cookie(\"access_token\") }\n", []int{2}},
+		{"two guarded runs in one chain", "package x\nvar n = \"access_token\" + \",\" + \"refresh_\" + \"token\"\n", []int{2, 2}},
 		{"in a path not excluded", "package x\nvar n = \"access_token\"\n", []int{2}},
 	}
 	for _, tc := range reported {
@@ -239,6 +288,8 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 		{"partial concatenation", "package x\nvar n = \"access_\" + \"tok\"\n"},
 		{"concatenation with a variable", "package x\nfunc f(s string) string { return \"access_\" + s }\n"},
 		{"constant reference", "package x\nimport \"github.com/softsrv/rowbot/internal/http/names\"\nvar n = names.AccessTokenCookie\n"},
+		{"clean longer concatenation", "package x\nvar n = \"session\" + \": \" + (\"miss\" + \"ing\")\n"},
+		{"guarded name split across a literal boundary", "package x\nvar n = \"refresh_\" + \"token: missing\"\n"},
 		{"comment", "package x\n// access_token\nvar n = 1\n"},
 		{"integer", "package x\nvar n = 1 + 2\n"},
 	}
@@ -284,5 +335,38 @@ func TestSessionCookieLiteralDetector(t *testing.T) {
 				t.Fatalf("want 1 violation, got %+v", got)
 			}
 		})
+	}
+}
+
+func TestGuardedGoFilesScope(t *testing.T) {
+	fsys := fstest.MapFS{
+		"go.mod":                               {Data: []byte("module m\n")},
+		"internal/http/router.go":              {Data: []byte("package http\n")},
+		"internal/http/router_test.go":         {Data: []byte("package http\n")},
+		"scripts/testdata/tailwind/helpers.go": {Data: []byte("package tailwind\n")},
+		"cmd/mockc2/testdata/x.go":             {Data: []byte("package testdata\n")},
+		"internal/oauth/discord.go":            {Data: []byte("package oauth\n")},
+		"web/static/notgo.js":                  {Data: []byte("")},
+		"vendor/example.com/v/v.go":            {Data: []byte("package v\n")},
+		"web/node_modules/p/p.go":              {Data: []byte("package p\n")},
+		".git/hooks/h.go":                      {Data: []byte("package h\n")},
+		"tools/sub/go.mod":                     {Data: []byte("module sub\n")},
+		"tools/sub/main.go":                    {Data: []byte("package main\n")},
+		"tools/own.go":                         {Data: []byte("package tools\n")},
+	}
+	got, err := guardedGoFiles(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(got)
+	want := []string{
+		"cmd/mockc2/testdata/x.go",
+		"internal/http/router.go",
+		"internal/oauth/discord.go",
+		"scripts/testdata/tailwind/helpers.go",
+		"tools/own.go",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("guardedGoFiles = %v, want %v", got, want)
 	}
 }
