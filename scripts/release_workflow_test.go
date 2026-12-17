@@ -1,12 +1,50 @@
 package scripts_test
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestLegacyReleaseTargetsAbsent(t *testing.T) {
+	root := "."
+	if _, err := os.Stat("Makefile"); os.IsNotExist(err) {
+		root = ".." // `go test ./...` runs from scripts/.
+	}
+	data, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fail before invoking make if either former rule is restored.
+	legacyRule := regexp.MustCompile(`(?m)^[ \t]*(release|v%)[ \t]*:`)
+	if rule := legacyRule.Find(data); rule != nil {
+		t.Fatalf("root Makefile still declares legacy rule %q", rule)
+	}
+
+	for _, target := range []string{"release", "v1.2.3"} {
+		t.Run(target, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			// Dry-run the real target resolution. Block the shell as well: make
+			// can execute recipes marked recursive even with --just-print.
+			cmd := exec.CommandContext(ctx, "make", "--just-print", "--file=Makefile", "SHELL=/bin/false", "--", target)
+			cmd.Dir = root
+			cmd.Env = append(cmd.Environ(), "LC_ALL=C", "MAKEFLAGS=", "MFLAGS=", "GNUMAKEFLAGS=", "MAKEFILES=")
+			out, err := cmd.CombinedOutput()
+			// GNU make 3.81 uses a backtick for the opening quote.
+			diagnostic := strings.ReplaceAll(string(out), "`", "'")
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 ||
+				!strings.Contains(diagnostic, "No rule to make target '"+target+"'.") {
+				t.Fatalf("make must reject %q as an unknown target; got %v\n%s", target, err, out)
+			}
+		})
+	}
+}
 
 func TestReleaseWorkflow(t *testing.T) {
 	t.Run("MainPushCI", func(t *testing.T) {
