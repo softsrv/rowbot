@@ -1,11 +1,10 @@
 name: Release
 
-# Fires on a version tag push (e.g. v1.2.3) — tagging a release is the
-# explicit trigger to build, publish, and deploy, not every commit to main.
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
@@ -15,74 +14,91 @@ env:
 
 jobs:
   build-and-deploy:
+    # Only trust CI for pushes to this repository, not PRs from forks whose branch is named main.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release
+      cancel-in-progress: false
+      # A late CI completion must not replace a newer pending release.
+      queue: max
 
     steps:
+      - name: Read CI commit SHA
+        id: commit
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.commit.outputs.sha }}
+
+      - name: Check current main tip
+        id: main-tip
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          main_ref=$(git ls-remote --exit-code origin refs/heads/main)
+          if [[ "${main_ref%%$'\t'*}" == "$HEAD_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping release: $HEAD_SHA is no longer the main tip."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Docker Buildx
+        if: steps.main-tip.outputs.current == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.39.1
 
       - name: Log in to Docker Hub
+        if: steps.main-tip.outputs.current == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      # Derives image tags from the pushed git tag, e.g. refs/tags/v1.2.3 ->
-      # docker.io/<user>/rowbot:1.2.3 and :latest. The semver handler strips
-      # the leading "v" — git tag v1.2.3 is published as tag 1.2.3.
-      - name: Compute image tags
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest
-
       - name: Build and push
+        if: steps.main-tip.outputs.current == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
           build-args: |
             APP_ENV=production
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${{ steps.commit.outputs.sha }}
+            ${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: GCloud Auth
+        if: steps.main-tip.outputs.current == 'true'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           credentials_json: "${{ secrets.GCP_ACCOUNT_JSON }}"
 
       - name: setup-gcloud-sdk
+        if: steps.main-tip.outputs.current == 'true'
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
         with:
           version: '595.0.0'
 
-      # Deploy the exact image just built and pushed above — reuses the same
-      # "v" stripping as the Docker tag so the two never drift apart.
-      - name: Compute deploy image tag
-        id: img
-        run: echo "image_tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      # deploy/service.yaml is the single source of truth for the service's
-      # config — everything except the image tag (which changes per release,
-      # so it's substituted here rather than hand-edited) lives there, not in
-      # this workflow or the Cloud Run console.
+      # deploy/service.yaml owns the service config; only the image is substituted here.
       - name: Render Cloud Run service YAML
-        run: sed "s|__IMAGE__|${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}|" deploy/service.yaml > /tmp/service.yaml
+        if: steps.main-tip.outputs.current == 'true'
         env:
-          IMAGE_TAG: ${{ steps.img.outputs.image_tag }}
+          IMAGE: ${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${{ steps.commit.outputs.sha }}
+        run: sed "s|__IMAGE__|${IMAGE}|" deploy/service.yaml > /tmp/service.yaml
 
-      # services replace sets the live service to exactly this spec (not a
-      # merge) — anything configured by hand in the console that isn't in
-      # deploy/service.yaml gets reset on every deploy.
+      # services replace resets console changes not reflected in deploy/service.yaml.
       - name: Deploy to Cloud Run
+        if: steps.main-tip.outputs.current == 'true'
         run: gcloud run services replace /tmp/service.yaml --region us-central1
