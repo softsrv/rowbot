@@ -4,9 +4,10 @@
 # configured in the console) — anything you change by hand in the Cloud Run
 # UI will be overwritten by the next deploy unless it's reflected here too.
 #
-# The container image placeholder below is substituted by
-# .github/workflows/release.yml at deploy time — don't fill that one in by
-# hand, everything can be configured.
+# After successful CI on a push to main, .github/workflows/release.yml
+# substitutes the commit-SHA-tagged image below and deploys it if the commit
+# is still the main tip when Release starts. Leave the placeholder as-is;
+# no Git tag or manual step is required.
 # see official reference: https://docs.cloud.google.com/run/docs/reference/yaml/v1
 #
 apiVersion: serving.knative.dev/v1
