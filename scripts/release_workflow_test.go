@@ -68,6 +68,9 @@ func TestReleaseWorkflow(t *testing.T) {
 		sha      = "${{ steps.commit.outputs.sha }}"
 		image    = "${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}"
 		shaImage = image + ":" + sha
+		// Cloud Run pulls the pushed tag through the Artifact Registry
+		// remote repository that proxies Docker Hub, not via mirror.gcr.io.
+		deployImage = "us-central1-docker.pkg.dev/softsrv-206519/dockerhub/" + shaImage
 	)
 
 	t.Run("CommitImage", func(t *testing.T) {
@@ -94,7 +97,7 @@ github.event.workflow_run.head_repository.full_name == github.repository`)
 		wantWorkflowBlock(t, buildInputs, "tags", "|\n"+shaImage+"\n"+image+":latest")
 
 		render, remaining := takeReleaseStep(t, remaining, "Render Cloud Run service YAML")
-		wantWorkflowBlock(t, workflowBlock(t, render, "env"), "IMAGE", shaImage)
+		wantWorkflowBlock(t, workflowBlock(t, render, "env"), "IMAGE", deployImage)
 		wantWorkflowBlock(t, render, "run", `sed "s|__IMAGE__|${IMAGE}|" deploy/service.yaml > /tmp/service.yaml`)
 		deploy, _ := takeReleaseStep(t, remaining, "Deploy to Cloud Run")
 		wantWorkflowBlock(t, deploy, "run", "gcloud run services replace /tmp/service.yaml --region us-central1")
