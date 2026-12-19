@@ -7,7 +7,10 @@
 # After successful CI on a push to main, .github/workflows/release.yml
 # substitutes the commit-SHA-tagged image below and deploys it if the commit
 # is still the main tip when Release starts. Leave the placeholder as-is;
-# no Git tag or manual step is required.
+# no Git tag or manual step is required. The image is pushed to Docker Hub
+# but pulled through the Artifact Registry remote repository that proxies
+# Docker Hub (us-central1-docker.pkg.dev/softsrv-206519/dockerhub/...),
+# because mirror.gcr.io doesn't have a just-pushed tag.
 # see official reference: https://docs.cloud.google.com/run/docs/reference/yaml/v1
 #
 apiVersion: serving.knative.dev/v1

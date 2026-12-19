@@ -92,10 +92,17 @@ jobs:
           version: '595.0.0'
 
       # deploy/service.yaml owns the service config; only the image is substituted here.
+      #
+      # Cloud Run can't reliably pull a fresh Docker Hub tag: it resolves
+      # docker.io images through mirror.gcr.io, a cache that doesn't have a
+      # just-pushed tag ("Image 'mirror.gcr.io/...' not found"). So it pulls
+      # the same tag through the Artifact Registry remote repository
+      # `dockerhub` (us-central1), which proxies Docker Hub and fetches on a
+      # miss. The image is still the one pushed above.
       - name: Render Cloud Run service YAML
         if: steps.main-tip.outputs.current == 'true'
         env:
-          IMAGE: ${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${{ steps.commit.outputs.sha }}
+          IMAGE: us-central1-docker.pkg.dev/softsrv-206519/dockerhub/${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${{ steps.commit.outputs.sha }}
         run: sed "s|__IMAGE__|${IMAGE}|" deploy/service.yaml > /tmp/service.yaml
 
       # services replace resets console changes not reflected in deploy/service.yaml.
