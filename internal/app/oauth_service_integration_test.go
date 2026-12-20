@@ -325,6 +325,51 @@ func TestIntegration_OAuthService_LinkConcept2(t *testing.T) {
 	assertStoredTokens(t, fx, "concept2", c2ID, fx.fakes.c2Access, fx.fakes.c2Refresh)
 }
 
+// Reconnecting after Concept2 refused the refresh token: the identity exists
+// but its tokens were cleared. Linking the same Concept2 account again keeps
+// the identity and stores fresh tokens.
+func TestIntegration_OAuthService_LinkConcept2_ReconnectSameAccount(t *testing.T) {
+	fx := newOAuthFixture(t)
+	user := seedUser(t, fx.pool)
+	c2ID := strconv.Itoa(fx.fakes.c2User.ID)
+	identity := seedOAuthIdentity(t, fx.pool, user.ID, "concept2", c2ID)
+
+	if !fx.svc.Concept2NeedsReconnect(context.Background(), identity.ID) {
+		t.Fatal("Concept2NeedsReconnect = false before relinking; want true (no stored token)")
+	}
+	if err := fx.svc.LinkConcept2(context.Background(), user.ID, "code"); err != nil {
+		t.Fatalf("LinkConcept2: %v", err)
+	}
+	got, err := fx.svc.GetConcept2Identity(context.Background(), user.ID)
+	if err != nil || got.ID != identity.ID {
+		t.Fatalf("concept2 identity = %v, %v; want the original %v kept", got.ID, err, identity.ID)
+	}
+	assertStoredTokens(t, fx, "concept2", c2ID, fx.fakes.c2Access, fx.fakes.c2Refresh)
+	if fx.svc.Concept2NeedsReconnect(context.Background(), identity.ID) {
+		t.Error("Concept2NeedsReconnect = true after relinking; want false")
+	}
+}
+
+// Linking a different Concept2 account replaces the user's old link instead
+// of failing on the one-identity-per-provider constraint.
+func TestIntegration_OAuthService_LinkConcept2_ReplacesOtherAccount(t *testing.T) {
+	fx := newOAuthFixture(t)
+	user := seedUser(t, fx.pool)
+	c2ID := strconv.Itoa(fx.fakes.c2User.ID)
+	oldIdentity := seedOAuthIdentity(t, fx.pool, user.ID, "concept2", strconv.FormatInt(randConcept2ID(t), 10))
+
+	if err := fx.svc.LinkConcept2(context.Background(), user.ID, "code"); err != nil {
+		t.Fatalf("LinkConcept2: %v", err)
+	}
+	if n := oauthCountRows(t, fx.pool, "SELECT count(*) FROM oauth_identities WHERE id = $1", oldIdentity.ID); n != 0 {
+		t.Errorf("old concept2 identity rows = %d; want 0 (replaced)", n)
+	}
+	if got := oauthIdentityOwner(t, fx.pool, "concept2", c2ID); got != user.ID {
+		t.Errorf("identity user_id = %v; want caller %v", got, user.ID)
+	}
+	assertStoredTokens(t, fx, "concept2", c2ID, fx.fakes.c2Access, fx.fakes.c2Refresh)
+}
+
 func TestIntegration_OAuthService_LinkConcept2_AlreadyLinkedToOtherUser(t *testing.T) {
 	fx := newOAuthFixture(t)
 	owner := seedUser(t, fx.pool)

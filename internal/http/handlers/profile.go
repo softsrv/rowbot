@@ -45,6 +45,7 @@ type ProfileOAuthServicer interface {
 	IsConcept2Enabled() bool
 	GetDiscordIdentity(ctx context.Context, userID uuid.UUID) (db.OauthIdentity, error)
 	GetConcept2Identity(ctx context.Context, userID uuid.UUID) (db.OauthIdentity, error)
+	Concept2NeedsReconnect(ctx context.Context, identityID uuid.UUID) bool
 	GetDiscordGuildMemberships(ctx context.Context, userID uuid.UUID) ([]app.GuildMembership, error)
 }
 
@@ -109,13 +110,14 @@ func (h *ProfileHandler) ProfilePage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := map[string]any{
-		"User":                 user,
-		"Concept2Enabled":      false,
-		"Concept2Linked":       false,
-		"Concept2Username":     "",
-		"DiscordEnabled":       h.oauth != nil && h.oauth.IsDiscordEnabled(),
-		"DiscordBotInstallURL": h.discordBotInstallURL,
-		"RegisterableGuilds":   []app.GuildMembership(nil),
+		"User":                   user,
+		"Concept2Enabled":        false,
+		"Concept2Linked":         false,
+		"Concept2Username":       "",
+		"Concept2NeedsReconnect": false,
+		"DiscordEnabled":         h.oauth != nil && h.oauth.IsDiscordEnabled(),
+		"DiscordBotInstallURL":   h.discordBotInstallURL,
+		"RegisterableGuilds":     []app.GuildMembership(nil),
 	}
 
 	if h.oauth != nil && h.oauth.IsConcept2Enabled() {
@@ -123,6 +125,7 @@ func (h *ProfileHandler) ProfilePage(w http.ResponseWriter, r *http.Request) {
 		if identity, err := h.oauth.GetConcept2Identity(r.Context(), user.ID); err == nil {
 			data["Concept2Linked"] = true
 			data["Concept2Username"] = identity.ProviderUsername.String
+			data["Concept2NeedsReconnect"] = h.oauth.Concept2NeedsReconnect(r.Context(), identity.ID)
 		}
 	}
 

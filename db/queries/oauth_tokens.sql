@@ -11,3 +11,6 @@ RETURNING *;
 
 -- name: GetOAuthTokenByIdentity :one
 SELECT * FROM oauth_tokens WHERE oauth_identity_id = $1 LIMIT 1;
+
+-- name: DeleteOAuthTokenByIdentity :exec
+DELETE FROM oauth_tokens WHERE oauth_identity_id = $1;
