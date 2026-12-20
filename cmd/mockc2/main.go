@@ -13,7 +13,7 @@
 //
 // Usage:
 //
-//	go run ./cmd/mockc2 [--port 4010] [--data cmd/mockc2/testdata/c2_results.json]
+//	go run ./cmd/mockc2 [--port 4010] [--data cmd/mockc2/testdata/c2_results.json] [--refuse-refresh]
 //
 // Then, in a separate terminal, run the app against it for a test session:
 //
@@ -63,6 +63,7 @@ func main() {
 
 	port := flag.Int("port", 4010, "port to listen on")
 	dataPath := flag.String("data", "cmd/mockc2/testdata/c2_results.json", "path to the results fixture file")
+	refuseRefresh := flag.Bool("refuse-refresh", false, "answer refresh-token grants with 400 invalid_grant, as Concept2 does for an expired, revoked or already-used refresh token")
 	target := flag.String("target", "", "webhook URL the UI's Send button POSTs to (default: http://localhost:PORT/webhooks/concept2, PORT from .env or 8080)")
 	flag.Parse()
 
@@ -125,13 +126,21 @@ func main() {
 	})
 
 	// POST /oauth/access_token — covers both the code exchange and the
-	// refresh-token grant with one fake-but-valid-looking response, so
-	// RowingService's "refresh if expiring soon" path doesn't hard-fail if
-	// it happens to trigger during a test session.
+	// refresh-token grant. Each call issues a fresh token pair in Concept2's
+	// current long-JWT format (see tokens.go). With --refuse-refresh, the
+	// refresh grant instead fails the way Concept2 refuses a dead refresh
+	// token, to exercise the app's "reconnect Concept2" path.
 	mux.HandleFunc("POST /oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
+		if *refuseRefresh && r.FormValue("grant_type") == "refresh_token" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":             "invalid_grant",
+				"error_description": "The refresh token is invalid.",
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"access_token":  "mock-access-token",
-			"refresh_token": "mock-refresh-token",
+			"access_token":  mockJWT("access", mockAccessTokenLen),
+			"refresh_token": mockJWT("refresh", mockRefreshTokenLen),
 			"token_type":    "Bearer",
 			"expires_in":    86400,
 			"scope":         "user:read,results:read",

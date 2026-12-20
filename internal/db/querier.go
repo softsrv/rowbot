@@ -20,6 +20,7 @@ type Querier interface {
 	DeleteExpiredRefreshTokens(ctx context.Context) (int64, error)
 	DeleteGuildSettings(ctx context.Context, guildID string) error
 	DeleteOAuthIdentity(ctx context.Context, id uuid.UUID) error
+	DeleteOAuthTokenByIdentity(ctx context.Context, oauthIdentityID uuid.UUID) error
 	DeleteStaleVerificationCodes(ctx context.Context) (int64, error)
 	DeleteUserByID(ctx context.Context, id uuid.UUID) error
 	GetDiscordGuildByGuildID(ctx context.Context, guildID string) (DiscordGuild, error)

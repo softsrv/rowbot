@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/softsrv/rowbot/internal/app"
@@ -35,6 +37,7 @@ type rowingFakes struct {
 	discordOther  int            // any other Discord request
 	newAccess     string         // access token the fake refresh returns
 	newRefresh    string         // refresh token the fake refresh returns
+	refuseRefresh bool           // refresh answers 400 invalid_grant instead
 }
 
 func (f *rowingFakes) concept2Handler(t *testing.T) http.HandlerFunc {
@@ -49,6 +52,11 @@ func (f *rowingFakes) concept2Handler(t *testing.T) http.HandlerFunc {
 			f.refreshCalls++
 			f.refreshTokens = append(f.refreshTokens, r.PostForm.Get("refresh_token"))
 			w.Header().Set("Content-Type", "application/json")
+			if f.refuseRefresh {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"The refresh token is invalid."}`))
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token":  f.newAccess,
 				"refresh_token": f.newRefresh,
@@ -268,6 +276,36 @@ func TestIntegration_RowingService_ProcessResult_RefreshesExpiredToken(t *testin
 	refresh, err := enc.Decrypt(stored.RefreshTokenEnc)
 	if err != nil || string(refresh) != fakes.newRefresh {
 		t.Fatalf("stored refresh token = %q, %v; want %q", refresh, err, fakes.newRefresh)
+	}
+}
+
+// A refresh token Concept2 refuses (invalid_grant) can never work again: the
+// stored tokens are dropped and the result discarded, so the next webhook for
+// this user is a quiet "no stored token" discard rather than another failure.
+func TestIntegration_RowingService_ProcessResult_ClearsTokenOnInvalidGrant(t *testing.T) {
+	svc, pool, enc, fakes := newRowingHarness(t)
+	user, identity, c2ID := seedConcept2User(t, pool)
+	seedOAuthToken(t, pool, enc, identity.ID, "c2-access-old-"+randSuffix(t), "c2-refresh-old-"+randSuffix(t), time.Now().Add(-time.Hour))
+	guild := seedDiscordGuild(t, pool)
+	seedGuildSettings(t, pool, guild.GuildID)
+	seedDiscordRegistration(t, pool, guild.GuildID, "", user.ID)
+	fakes.refuseRefresh = true
+
+	for i, resultID := range []int64{108, 109} {
+		if err := svc.ProcessResult(context.Background(), c2ID, resultID); err != nil {
+			t.Fatalf("ProcessResult #%d = %v; want nil (discard)", i+1, err)
+		}
+	}
+	refresh, results, discord, _ := fakes.snapshot()
+	if refresh != 1 || results != 0 || discord != 0 {
+		t.Fatalf("requests: concept2 refresh=%d result=%d, discord=%d; want 1 refresh only", refresh, results, discord)
+	}
+
+	if _, err := db.New(pool).GetOAuthTokenByIdentity(context.Background(), identity.ID); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("oauth_tokens lookup err = %v; want pgx.ErrNoRows (token cleared)", err)
+	}
+	if _, err := db.New(pool).GetOAuthIdentityByUserAndProvider(context.Background(), db.GetOAuthIdentityByUserAndProviderParams{UserID: user.ID, Provider: "concept2"}); err != nil {
+		t.Fatalf("concept2 identity should be kept so the user can reconnect: %v", err)
 	}
 }
 

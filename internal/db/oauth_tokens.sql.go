@@ -12,6 +12,15 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteOAuthTokenByIdentity = `-- name: DeleteOAuthTokenByIdentity :exec
+DELETE FROM oauth_tokens WHERE oauth_identity_id = $1
+`
+
+func (q *Queries) DeleteOAuthTokenByIdentity(ctx context.Context, oauthIdentityID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteOAuthTokenByIdentity, oauthIdentityID)
+	return err
+}
+
 const getOAuthTokenByIdentity = `-- name: GetOAuthTokenByIdentity :one
 SELECT id, oauth_identity_id, access_token_enc, refresh_token_enc, scope, expires_at, created_at, updated_at FROM oauth_tokens WHERE oauth_identity_id = $1 LIMIT 1
 `

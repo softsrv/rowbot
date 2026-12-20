@@ -38,6 +38,23 @@ go run ./cmd/mockc2
 go run ./cmd/mockc2 --port 4020 --data cmd/mockc2/testdata/c2_results.json
 ```
 
+```bash
+# Refuse refresh-token grants with invalid_grant, to try the
+# "reconnect Concept2" path on the profile page
+go run ./cmd/mockc2 --refuse-refresh
+```
+
+The app only refreshes a token that is expired or expires within a minute,
+so to hit this path, expire your stored token first:
+
+```sql
+UPDATE oauth_tokens SET expires_at = NOW() - INTERVAL '1 hour'
+WHERE oauth_identity_id = (SELECT id FROM oauth_identities WHERE provider = 'concept2' AND user_id = '<your user id>');
+```
+
+Then send a webhook from the fixture browser: the app drops the stored
+token and the profile page shows **Reconnect**.
+
 In a separate terminal, run the app against it for a test session:
 
 ```bash
@@ -77,4 +94,4 @@ A flash banner at the top of the page reports the result after each send
 | `GET /api/users/me/results/{id}` | The one endpoint `ProcessResult` actually calls. 404s (matching the fixture file's contents) if the ID isn't present. |
 | `GET /api/users/me/results` | List endpoint, `?per_page=N` supported. Nothing in the current pipeline calls this, but it's cheap to serve from the same fixture. |
 | `GET /api/users/me` | Minimal profile stub. |
-| `POST /oauth/access_token` | Returns a fake-but-valid-shaped token response, covering both the code-exchange and refresh-token grants, so a token-refresh attempt during a test session doesn't hard-fail. |
+| `POST /oauth/access_token` | Returns a fresh fake token pair for both the code-exchange and refresh-token grants, so a token refresh during a test session doesn't hard-fail. The tokens are shaped like Concept2's current ones: JWTs of varying length, about 1,100 characters (access) and 850 (refresh). With `--refuse-refresh`, the refresh grant returns `400 {"error": "invalid_grant"}` instead, as Concept2 does for an expired, revoked or already-used refresh token. |

@@ -313,9 +313,29 @@ func (s *OAuthService) LinkConcept2(ctx context.Context, userID uuid.UUID, code 
 
 	qtx := s.q.WithTx(tx)
 
-	identity, err := s.createOAuthIdentity(ctx, qtx, userID, concept2Provider, providerUserID, c2User.DisplayName())
-	if err != nil {
-		return err
+	// A user who is already linked can connect again: to the same Concept2
+	// account (reconnecting after Concept2 refused the stored refresh
+	// token, see Concept2NeedsReconnect) only the tokens are replaced; to a
+	// different one, the old link is replaced.
+	identity, err := qtx.GetOAuthIdentityByUserAndProvider(ctx, db.GetOAuthIdentityByUserAndProviderParams{
+		UserID:   userID,
+		Provider: concept2Provider,
+	})
+	switch {
+	case err == nil && identity.ProviderUserID == providerUserID:
+		// Reconnect: keep the identity, store the new tokens below.
+	case err == nil || errors.Is(err, pgx.ErrNoRows):
+		if err == nil {
+			if err := qtx.DeleteOAuthIdentity(ctx, identity.ID); err != nil {
+				return fmt.Errorf("replace concept2 identity: %w", err)
+			}
+		}
+		identity, err = s.createOAuthIdentity(ctx, qtx, userID, concept2Provider, providerUserID, c2User.DisplayName())
+		if err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("lookup user's concept2 identity: %w", err)
 	}
 
 	if err := s.storeEncryptedTokens(ctx, qtx, identity.ID, tok.AccessToken, tok.RefreshToken, tok.Scope, tok.ExpiresIn); err != nil {
@@ -351,6 +371,22 @@ func (s *OAuthService) GetConcept2Identity(ctx context.Context, userID uuid.UUID
 	})
 }
 
+// Concept2NeedsReconnect reports whether the given Concept2 identity has lost
+// its stored tokens, which happens when Concept2 refuses the refresh token
+// (see RowingService.ProcessResult). The user must link Concept2 again before
+// results can be fetched. A lookup failure other than "no token" reports
+// false, so a database hiccup never tells the user to reconnect.
+func (s *OAuthService) Concept2NeedsReconnect(ctx context.Context, identityID uuid.UUID) bool {
+	_, err := s.q.GetOAuthTokenByIdentity(ctx, identityID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "oauth_service: lookup concept2 token failed", "identity_id", identityID, "error", err)
+	}
+	return false
+}
+
 // RefreshConcept2Token fetches a fresh access token using the stored refresh
 // token and updates the oauth_tokens row. Call this before any Concept2 API
 // request when the stored token may be expired.
@@ -378,6 +414,13 @@ func (s *OAuthService) RefreshConcept2Token(ctx context.Context, userID uuid.UUI
 	}
 
 	tok, err := s.concept2.RefreshToken(ctx, string(refreshPlain))
+	if errors.Is(err, oauth.ErrConcept2InvalidGrant) {
+		// The refresh token can never work again; drop the stored tokens so
+		// Concept2NeedsReconnect reports it.
+		if delErr := s.q.DeleteOAuthTokenByIdentity(ctx, identity.ID); delErr != nil {
+			return fmt.Errorf("clear refused concept2 token: %w", delErr)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("concept2 token refresh: %w", err)
 	}

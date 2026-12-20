@@ -3,7 +3,9 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,6 +18,15 @@ const (
 	concept2UserPath      = "/api/users/me"
 	concept2Scope         = "user:read,results:read"
 )
+
+// ErrConcept2InvalidGrant reports that Concept2 refused a refresh token
+// because it is expired, revoked or already used (HTTP 400 with
+// "error": "invalid_grant"). Retrying with the same token can never succeed:
+// the user has to link their Concept2 account again.
+var ErrConcept2InvalidGrant = errors.New("concept2 refused the refresh token (invalid_grant)")
+
+// maxTokenErrorBody caps how much of a token-endpoint error body is read.
+const maxTokenErrorBody = 4 << 10
 
 // Concept2TokenResponse holds the OAuth token response from Concept2.
 type Concept2TokenResponse struct {
@@ -139,6 +150,9 @@ func (c *Concept2Client) RefreshToken(ctx context.Context, refreshToken string) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusBadRequest && tokenErrorCode(resp.Body) == "invalid_grant" {
+			return Concept2TokenResponse{}, fmt.Errorf("concept2 refresh: %w", ErrConcept2InvalidGrant)
+		}
 		return Concept2TokenResponse{}, fmt.Errorf("concept2 refresh: status %d", resp.StatusCode)
 	}
 	var tok Concept2TokenResponse
@@ -146,6 +160,18 @@ func (c *Concept2Client) RefreshToken(ctx context.Context, refreshToken string) 
 		return Concept2TokenResponse{}, fmt.Errorf("concept2 refresh: decode: %w", err)
 	}
 	return tok, nil
+}
+
+// tokenErrorCode returns the OAuth "error" field of a token-endpoint error
+// body, or "" if the body is not a JSON object with that field.
+func tokenErrorCode(body io.Reader) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(body, maxTokenErrorBody)).Decode(&e); err != nil {
+		return ""
+	}
+	return e.Error
 }
 
 // CurrentUser fetches the authenticated Concept2 user's profile.

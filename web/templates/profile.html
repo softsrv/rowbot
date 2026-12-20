@@ -16,15 +16,17 @@
     <div class="card-body">
       <h3 class="card-title text-lg">Connections</h3>
 
-      <div class="flex items-center justify-between py-2">
+      <div class="flex flex-wrap items-center justify-between gap-3 py-2">
         <div class="flex items-center gap-3">
-          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-blue-600">
+          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0 text-blue-600">
             <circle cx="12" cy="12" r="10"/>
             <path d="M12 6v6l4 2"/>
           </svg>
           <div>
             <p class="font-medium">Concept2 Logbook</p>
-            {{if .Concept2Linked}}
+            {{if .Concept2NeedsReconnect}}
+            <p class="text-sm text-warning">Connection expired. Reconnect to keep posting results.</p>
+            {{else if .Concept2Linked}}
             <p class="text-sm text-base-content/60">Connected as {{.Concept2Username}}</p>
             {{else}}
             <p class="text-sm text-base-content/60">Not connected</p>
@@ -32,7 +34,10 @@
           </div>
         </div>
 
-        <div id="concept2-action">
+        <div id="concept2-action" class="flex flex-wrap gap-2">
+          {{if .Concept2NeedsReconnect}}
+          <a href="/auth/concept2/link?next=profile" class="btn btn-sm btn-primary">Reconnect</a>
+          {{end}}
           {{if .Concept2Linked}}
           <button hx-post="/profile/connections/concept2/unlink"
                   hx-target="#concept2-action"

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/softsrv/rowbot/internal/app"
@@ -42,15 +43,29 @@ func (f *fakeProfileUsers) SetSetupProgress(context.Context, uuid.UUID, int32) e
 type fakeProfileOAuth struct {
 	memberships []app.GuildMembership
 	identity    db.OauthIdentity
+
+	// Concept2: disabled unless concept2Enabled; linked when
+	// concept2Identity is non-nil.
+	concept2Enabled        bool
+	concept2Identity       *db.OauthIdentity
+	concept2NeedsReconnect bool
+	reconnectCheckedID     uuid.UUID
 }
 
 func (f *fakeProfileOAuth) IsDiscordEnabled() bool  { return true }
-func (f *fakeProfileOAuth) IsConcept2Enabled() bool { return false }
+func (f *fakeProfileOAuth) IsConcept2Enabled() bool { return f.concept2Enabled }
 func (f *fakeProfileOAuth) GetDiscordIdentity(context.Context, uuid.UUID) (db.OauthIdentity, error) {
 	return f.identity, nil
 }
 func (f *fakeProfileOAuth) GetConcept2Identity(context.Context, uuid.UUID) (db.OauthIdentity, error) {
-	return db.OauthIdentity{}, nil
+	if f.concept2Identity == nil {
+		return db.OauthIdentity{}, pgx.ErrNoRows
+	}
+	return *f.concept2Identity, nil
+}
+func (f *fakeProfileOAuth) Concept2NeedsReconnect(_ context.Context, identityID uuid.UUID) bool {
+	f.reconnectCheckedID = identityID
+	return f.concept2NeedsReconnect
 }
 func (f *fakeProfileOAuth) GetDiscordGuildMemberships(context.Context, uuid.UUID) ([]app.GuildMembership, error) {
 	return f.memberships, nil
@@ -182,6 +197,7 @@ func serveProfileRequestWithHeaders(t *testing.T, user db.User, handler http.Han
 	mux.Handle(method+" /dashboard/servers/{guildID}/channel", wrapped)
 	mux.Handle(method+" /dashboard/servers/{guildID}", wrapped)
 	mux.Handle(method+" /profile/discord-registration", wrapped)
+	mux.Handle(method+" /profile", wrapped)
 
 	rr := httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
@@ -536,4 +552,67 @@ func TestRemoveGuildChannelAuthorizationAndHTMXResponse(t *testing.T) {
 			t.Fatalf("RemoveChannelSettings calls = %+v, want guild %s", discordReg.removeChannelSettingsCalls, guildID)
 		}
 	})
+}
+
+func TestProfilePageConcept2ConnectionStates(t *testing.T) {
+	user := db.User{ID: uuid.New(), Email: "rower@example.com", SetupProgress: 5}
+	identityID := uuid.New()
+	linked := &db.OauthIdentity{ID: identityID, ProviderUsername: pgtype.Text{String: "erg-fan", Valid: true}}
+
+	tests := []struct {
+		name           string
+		identity       *db.OauthIdentity
+		needsReconnect bool
+		want           []string
+		notWant        []string
+	}{
+		{
+			name:    "not connected",
+			want:    []string{"Not connected", `<a href="/auth/concept2/link?next=profile" class="btn btn-sm btn-outline">Connect</a>`},
+			notWant: []string{"Reconnect", "Disconnect", "Connection expired"},
+		},
+		{
+			name:     "connected",
+			identity: linked,
+			want:     []string{"Connected as erg-fan", `hx-post="/profile/connections/concept2/unlink"`},
+			notWant:  []string{"Reconnect", "Connection expired", "Not connected"},
+		},
+		{
+			name:           "needs reconnect",
+			identity:       linked,
+			needsReconnect: true,
+			want: []string{
+				"Connection expired. Reconnect to keep posting results.",
+				`<a href="/auth/concept2/link?next=profile" class="btn btn-sm btn-primary">Reconnect</a>`,
+				`hx-post="/profile/connections/concept2/unlink"`,
+			},
+			notWant: []string{"Connected as erg-fan", "Not connected"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oauthSvc := &fakeProfileOAuth{concept2Enabled: true, concept2Identity: tt.identity, concept2NeedsReconnect: tt.needsReconnect}
+			h := handlers.NewProfileHandler(&fakeProfileUsers{user: user}, oauthSvc, &fakeDiscordRegistration{}, "", newProfileRealTemplateRenderer(t), false)
+
+			rr := serveProfileRequest(t, user, h.ProfilePage, http.MethodGet, "/profile", nil)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			bodyBytes, _ := io.ReadAll(rr.Result().Body)
+			body := string(bodyBytes)
+			for _, want := range append([]string{"Discord servers"}, tt.want...) {
+				if !strings.Contains(body, want) {
+					t.Errorf("profile missing %q", want)
+				}
+			}
+			for _, notWant := range tt.notWant {
+				if strings.Contains(body, notWant) {
+					t.Errorf("profile unexpectedly contains %q", notWant)
+				}
+			}
+			if tt.identity != nil && oauthSvc.reconnectCheckedID != tt.identity.ID {
+				t.Errorf("Concept2NeedsReconnect checked identity %v, want %v", oauthSvc.reconnectCheckedID, tt.identity.ID)
+			}
+		})
+	}
 }

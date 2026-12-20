@@ -113,6 +113,21 @@ func (s *RowingService) ProcessResult(ctx context.Context, concept2UserID int64,
 		}
 
 		newTok, refreshErr := s.concept2.RefreshToken(ctx, string(refreshPlain))
+		if errors.Is(refreshErr, oauth.ErrConcept2InvalidGrant) {
+			// The link is dead for good (refresh token expired, revoked or
+			// already used). Drop the stored tokens so the profile page
+			// asks the user to reconnect, and so later webhooks for this
+			// user are discarded quietly instead of failing every time.
+			if delErr := s.q.DeleteOAuthTokenByIdentity(ctx, identity.ID); delErr != nil {
+				return fmt.Errorf("concept2 result: clear refused token: %w", delErr)
+			}
+			slog.Warn("concept2 result: refresh token refused, user must reconnect Concept2; discarding",
+				"concept2_user_id", concept2UserID,
+				"identity_id", identity.ID,
+				"result_id", resultID,
+			)
+			return nil
+		}
 		if refreshErr != nil {
 			slog.Error("concept2 result: token refresh failed",
 				"identity_id", identity.ID,
