@@ -28,8 +28,8 @@ const (
 	headerHeight = 100
 
 	// heroStatsHeight is the height of the band of big pull-out numbers
-	// (time, avg pace, avg watts, calories) drawn between the header and
-	// the splits table.
+	// (distance, time, avg pace, avg watts, calories) drawn between the
+	// header and the splits table.
 	heroStatsHeight = 84
 
 	// tableTopPad is the breathing room between the hero stats band and
@@ -84,8 +84,9 @@ type rgb struct {
 // RenderResultPNG draws a Concept2 workout result as a PNG "card" styled
 // like an engraved boathouse scoreboard plaque: an ivory ground, a masthead
 // with a tracked eyebrow and a serif small-caps sport label, a row of hero
-// stats pulled out of the summary (time, avg pace, avg watts, calories), a
-// ruled table whose remaining rows — if the workout has splits or intervals
+// stats pulled out of the summary (distance, time, avg pace, avg watts,
+// calories), a ruled table whose remaining rows — if the workout has splits
+// or intervals
 // — are the per-piece breakdown, and a closing brand/date footer. The
 // single fastest piece (by Pace()) is called out in bold text, its PACE
 // underline brass like every other row. The whole card has rounded corners
@@ -93,27 +94,9 @@ type rgb struct {
 // mimicking a double-ruled plaque edge. It returns the PNG-encoded bytes.
 func RenderResultPNG(result concept2.Result) ([]byte, error) {
 	title, _ := sportLabelAndColor(result.Type)
-	subtitle := result.WorkoutType
-	if subtitle != "" {
-		subtitle = humanizeWorkoutType(subtitle) + " - " + workoutSubtitleMetric(result)
-	}
+	subtitle := headerSubtitle(result)
 
 	pieces := result.Workout.Pieces()
-
-	// The summary row is a synthetic Split built from the result's own
-	// totals/averages. Its Pace()/Watts() use the exact same formula as
-	// Split's, computed from these same Time/Distance fields, so this
-	// renders identically to calling Result.AveragePace()/Watts() directly
-	// — letting the summary row (and the hero stats band) reuse every
-	// value function rather than needing a parallel set for
-	// concept2.Result.
-	summary := concept2.Split{
-		Time:       result.Time,
-		Distance:   result.Distance,
-		StrokeRate: result.StrokeRate,
-		Calories:   result.Calories,
-		HeartRate:  result.HeartRate,
-	}
 
 	hasHR := result.HeartRate != nil
 	for _, p := range pieces {
@@ -167,12 +150,7 @@ func RenderResultPNG(result concept2.Result) ([]byte, error) {
 	dc.Stroke()
 
 	drawHeader(dc, title, subtitle)
-	drawHeroStats(dc, float64(headerHeight), []heroStat{
-		{"Time", formatDuration(summary.Time)},
-		{"Avg pace", paceString(summary)},
-		{"Avg watts", wattsString(summary)},
-		{"Calories", strconv.Itoa(summary.Calories)},
-	})
+	drawHeroStats(dc, float64(headerHeight), heroStats(result))
 
 	if hasPieces {
 		tableTop := float64(headerHeight+heroStatsHeight) + tableTopPad
@@ -196,34 +174,38 @@ func RenderResultPNG(result concept2.Result) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// workoutSubtitleMetric returns the single headline metric appended after
-// the workout type in the header subtitle: total time for time-based
-// workout types (those whose WorkoutType contains "Time", e.g.
-// "FixedTimeSplits"), otherwise total distance — which also covers types
-// that don't fit Concept2's Fixed<Distance|Time><Splits|Interval> naming
-// convention (e.g. "JustRow", "VariableInterval"), where distance is the
-// more meaningful default.
-func workoutSubtitleMetric(result concept2.Result) string {
-	if strings.Contains(result.WorkoutType, "Time") {
-		return formatDuration(result.Time)
-	}
-	return formatDistance(result.Distance)
+// headerSubtitle returns the line drawn under the sport label in the card
+// header. It is always empty: the distance (or, for time-based workouts,
+// the time) that used to sit beside the activity type is a hero stat now.
+func headerSubtitle(_ concept2.Result) string {
+	return ""
 }
 
-// humanizeWorkoutType inserts a space before each interior capital letter
-// of a Concept2 WorkoutType value (PascalCase, e.g. "FixedDistanceSplits"),
-// so it displays as "Fixed Distance Splits". Values with no interior
-// capital letters (e.g. "unknown", one of Concept2's documented
-// workout_type values) pass through unchanged — there's nothing to split.
-func humanizeWorkoutType(s string) string {
-	var b strings.Builder
-	for i, r := range s {
-		if i > 0 && unicode.IsUpper(r) {
-			b.WriteByte(' ')
-		}
-		b.WriteRune(r)
+// heroStats returns the hero stats band's gauges, in drawing order:
+// distance, time, avg pace, avg watts, calories. Distance is
+// result.Distance, which Concept2 reports as work distance only (rest
+// distance is a separate field this app never reads), so rest intervals
+// never count towards it.
+//
+// The average pace and watts come from a synthetic Split built from the
+// result's own totals. Its Pace()/Watts() use the exact same formula as
+// every table row, so the hero band reuses every value function rather
+// than needing a parallel set for concept2.Result.
+func heroStats(result concept2.Result) []heroStat {
+	summary := concept2.Split{
+		Time:       result.Time,
+		Distance:   result.Distance,
+		StrokeRate: result.StrokeRate,
+		Calories:   result.Calories,
+		HeartRate:  result.HeartRate,
 	}
-	return b.String()
+	return []heroStat{
+		{"Distance", formatDistance(summary.Distance)},
+		{"Time", formatDuration(summary.Time)},
+		{"Avg pace", paceString(summary)},
+		{"Avg watts", wattsString(summary)},
+		{"Calories", strconv.Itoa(summary.Calories)},
+	}
 }
 
 // maxHeaderTextWidth is the pixel budget for the header band's title/
@@ -399,12 +381,22 @@ type heroStat struct {
 	value string
 }
 
+// Font sizes and label tracking of the hero stats band. Each slot is
+// (canvasWidth-2*marginX)/len(stats) wide, so these must keep the widest
+// value and label inside one slot (see TestHeroStatsFitTheirSlot).
+const (
+	heroLabelSize     = 10.0
+	heroValueSize     = 22.0
+	heroLabelTracking = 1.3
+)
+
 // drawHeroStats draws a row of evenly-spaced stat gauges (muted tracked
 // monospace caption above, large bold monospace value below), separated by
 // hairline dividers and bounded top and bottom by rules — a ruled ledger
-// section rather than a shaded band. This pulls the headline numbers (time,
-// avg pace, avg watts, calories) out of the table below so they're readable
-// at a glance instead of buried in a bolded row of six columns.
+// section rather than a shaded band. This pulls the headline numbers
+// (distance, time, avg pace, avg watts, calories) out of the table below so
+// they're readable at a glance instead of buried in a bolded row of six
+// columns.
 func drawHeroStats(dc *gg.Context, top float64, stats []heroStat) {
 	if len(stats) == 0 {
 		return
@@ -418,8 +410,8 @@ func drawHeroStats(dc *gg.Context, top float64, stats []heroStat) {
 	dc.SetLineWidth(1)
 	dc.Stroke()
 
-	labelFace := loadFace(fontMonoBold, 10)
-	valueFace := loadFace(fontMonoBold, 22)
+	labelFace := loadFace(fontMonoBold, heroLabelSize)
+	valueFace := loadFace(fontMonoBold, heroValueSize)
 
 	for i, s := range stats {
 		cardX := float64(marginX) + float64(i)*cardWidth
@@ -433,7 +425,7 @@ func drawHeroStats(dc *gg.Context, top float64, stats []heroStat) {
 
 		dc.SetFontFace(labelFace)
 		setColor(dc, colorInkFaint)
-		drawTrackedCentered(dc, strings.ToUpper(s.label), centerX, top+28, 0.5, 1.3)
+		drawTrackedCentered(dc, strings.ToUpper(s.label), centerX, top+28, 0.5, heroLabelTracking)
 
 		dc.SetFontFace(valueFace)
 		setColor(dc, colorInk)

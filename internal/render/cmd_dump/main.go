@@ -8,9 +8,13 @@
 //	go run internal/render/cmd_dump/main.go [fixture]
 //
 // where [fixture] is one of: justrow, splits, splits-hr, intervals,
-// intervals-hr, many, skierg, bike, unknown (default: justrow).
+// intervals-hr, many, skierg, bike, unknown, timesplits, distsplits,
+// intervals-rest (default: justrow).
 //
-// Writes the rendered PNG to tmp/result.png.
+// Writes the rendered PNG to tmp/result.png, except for the three mock-up
+// previews (render.Previews: timesplits, distsplits, intervals-rest), which
+// each write their own file. The previews live in the render package so its
+// tests render them; this harness only writes the files.
 package main
 
 import (
@@ -28,6 +32,12 @@ func main() {
 	}
 
 	result, ok := fixtures[name]
+	outPath := "tmp/result.png"
+	for _, p := range render.Previews() {
+		if p.Name == name {
+			result, outPath, ok = p.Result, p.OutPath, true
+		}
+	}
 	if !ok {
 		fmt.Fprintf(os.Stderr, "unknown fixture %q; available: %s\n", name, availableNames())
 		os.Exit(1)
@@ -44,7 +54,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	const outPath = "tmp/result.png"
 	if err := os.WriteFile(outPath, data, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "write %s: %v\n", outPath, err)
 		os.Exit(1)
@@ -54,9 +63,12 @@ func main() {
 }
 
 func availableNames() string {
-	names := make([]string, 0, len(fixtures))
+	names := make([]string, 0, len(fixtures)+3)
 	for k := range fixtures {
 		names = append(names, k)
+	}
+	for _, p := range render.Previews() {
+		names = append(names, p.Name)
 	}
 	return fmt.Sprint(names)
 }
