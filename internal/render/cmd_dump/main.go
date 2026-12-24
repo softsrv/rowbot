@@ -11,7 +11,9 @@
 // intervals-hr, many, skierg, bike, unknown, timesplits, distsplits,
 // intervals-rest (default: justrow).
 //
-// Writes the rendered PNG to tmp/result.png.
+// Writes the rendered PNG to tmp/result.png, except for the mock-up
+// fixtures listed in outPaths, which each write their own file so the three
+// previews can be rendered side by side.
 package main
 
 import (
@@ -45,13 +47,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	const outPath = "tmp/result.png"
+	outPath, ok := outPaths[name]
+	if !ok {
+		outPath = "tmp/result.png"
+	}
 	if err := os.WriteFile(outPath, data, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "write %s: %v\n", outPath, err)
 		os.Exit(1)
 	}
 
 	fmt.Printf("wrote %s (%d bytes) using fixture %q\n", outPath, len(data), name)
+}
+
+// outPaths names the mock-up fixtures that write their own PNG.
+var outPaths = map[string]string{
+	"timesplits":     "tmp/mockup-time.png",
+	"distsplits":     "tmp/mockup-distance.png",
+	"intervals-rest": "tmp/mockup-intervals-rest.png",
 }
 
 func availableNames() string {
@@ -178,48 +190,54 @@ var fixtures = map[string]concept2.Result{
 		StrokeRate:    30,
 		WorkoutType:   "JustRow",
 	},
-	"timesplits": {
-		ID:            1010,
-		Date:          "2024-01-15 08:00:00",
-		Distance:      7410,
-		Type:          "rower",
-		Time:          18000,
-		TimeFormatted: "30:00.0",
-		StrokeRate:    22,
-		WorkoutType:   "FixedTimeSplits",
-		Calories:      455,
+	"timesplits": withPieceTotals(concept2.Result{
+		ID:          1010,
+		Date:        "2024-01-15 08:00:00",
+		Type:        "rower",
+		StrokeRate:  22,
+		WorkoutType: "FixedTimeSplits",
 		Workout: concept2.Workout{
 			Splits: makePieces(6, 3000, 1235, 0, 76),
 		},
-	},
-	"distsplits": {
-		ID:            1011,
-		Date:          "2024-01-15 08:00:00",
-		Distance:      5000,
-		Type:          "rower",
-		Time:          12120,
-		TimeFormatted: "20:12.0",
-		StrokeRate:    22,
-		WorkoutType:   "FixedDistanceSplits",
-		Calories:      312,
+	}),
+	"distsplits": withPieceTotals(concept2.Result{
+		ID:          1011,
+		Date:        "2024-01-15 08:00:00",
+		Type:        "rower",
+		StrokeRate:  22,
+		WorkoutType: "FixedDistanceSplits",
 		Workout: concept2.Workout{
 			Splits: makePieces(5, 2424, 1000, 0, 62),
 		},
-	},
-	"intervals-rest": {
-		ID:            1012,
-		Date:          "2024-01-15 08:00:00",
-		Distance:      3000,
-		Type:          "rower",
-		Time:          6840,
-		TimeFormatted: "11:24.0",
-		StrokeRate:    28,
-		WorkoutType:   "VariableInterval",
-		Calories:      201,
+	}),
+	"intervals-rest": withPieceTotals(concept2.Result{
+		ID:          1012,
+		Date:        "2024-01-15 08:00:00",
+		Type:        "rower",
+		StrokeRate:  28,
+		WorkoutType: "VariableInterval",
 		Workout: concept2.Workout{
 			Intervals: makePieces(6, 1140, 500, 600, 33),
 		},
-	},
+	}),
+}
+
+// withPieceTotals derives a fixture's headline totals from its pieces, so
+// they cannot drift apart: Distance and Time are work only (rest excluded,
+// as Concept2 reports them) and Calories is the pieces' sum. TimeFormatted
+// includes rest, as the API's does.
+func withPieceTotals(r concept2.Result) concept2.Result {
+	r.Distance, r.Time, r.Calories = 0, 0, 0
+	var rest int64
+	for _, p := range r.Workout.Pieces() {
+		r.Distance += p.Distance
+		r.Time += p.Time
+		r.Calories += p.Calories
+		rest += p.RestTime
+	}
+	total := r.Time + rest
+	r.TimeFormatted = fmt.Sprintf("%d:%02d.%d", total/600, total/10%60, total%10)
+	return r
 }
 
 // makePieces builds n identical pieces (splits or intervals) with the given

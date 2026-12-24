@@ -270,18 +270,27 @@ func TestSportLabelAndColor(t *testing.T) {
 	}
 }
 
-// statsResult has a value distinct per stat, and a piece total (2 x 1000 m
-// plus rest) that differs from result.Distance, so a swapped stat or a
-// sum-of-pieces Distance fails.
+// statsResult has a value distinct per stat, and a piece total (2 x 1000 m)
+// that differs from result.Distance, so a swapped stat or a Distance summed
+// from Splits or from Intervals fails. Pieces take the shape Concept2 sends:
+// interval workout types carry Workout.Intervals with rest; every other type
+// (splits, JustRow, empty) carries Workout.Splits with no rest.
 func statsResult(workoutType string, distance float64) concept2.Result {
-	piece := concept2.Split{Time: 3000, Distance: 1000, RestTime: 600, Calories: 50}
+	var workout concept2.Workout
+	if strings.Contains(workoutType, "Interval") {
+		piece := concept2.Split{Time: 3000, Distance: 1000, RestTime: 600, Calories: 50}
+		workout.Intervals = []concept2.Split{piece, piece}
+	} else {
+		piece := concept2.Split{Time: 3000, Distance: 1000, Calories: 50}
+		workout.Splits = []concept2.Split{piece, piece}
+	}
 	return concept2.Result{
 		Distance:    distance,
 		Type:        "rower",
 		Time:        13477,
 		Calories:    320,
 		WorkoutType: workoutType,
-		Workout:     concept2.Workout{Intervals: []concept2.Split{piece, piece}},
+		Workout:     workout,
 	}
 }
 
@@ -319,6 +328,22 @@ func TestHeroStatsDistanceIsResultDistance(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// Guard the fixture: pieces must be shaped as Concept2 sends
+			// them, and their total must differ from result.Distance.
+			w := tt.result.Workout
+			if strings.HasSuffix(tt.result.WorkoutType, "Splits") && (len(w.Splits) == 0 || len(w.Intervals) > 0) {
+				t.Fatalf("fixture: %s must carry Workout.Splits only", tt.result.WorkoutType)
+			}
+			var sum float64
+			for _, p := range w.Pieces() {
+				if !w.IsIntervals() && p.RestTime != 0 {
+					t.Fatalf("fixture: split carries rest time %d", p.RestTime)
+				}
+				sum += p.Distance
+			}
+			if len(w.Pieces()) > 0 && sum == tt.result.Distance {
+				t.Fatalf("fixture: piece total %.0f equals result.Distance", sum)
+			}
 			stats := heroStats(tt.result)
 			if stats[0].label != "Distance" || stats[0].value != tt.want {
 				t.Errorf("first stat = %v, want Distance %q", stats[0], tt.want)
