@@ -8,7 +8,8 @@
 //	go run internal/render/cmd_dump/main.go [fixture]
 //
 // where [fixture] is one of: justrow, splits, splits-hr, intervals,
-// intervals-hr, many, skierg, bike, unknown (default: justrow).
+// intervals-hr, many, skierg, bike, unknown, timesplits, distsplits,
+// intervals-rest (default: justrow).
 //
 // Writes the rendered PNG to tmp/result.png.
 package main
@@ -177,6 +178,65 @@ var fixtures = map[string]concept2.Result{
 		StrokeRate:    30,
 		WorkoutType:   "JustRow",
 	},
+	"timesplits": {
+		ID:            1010,
+		Date:          "2024-01-15 08:00:00",
+		Distance:      7410,
+		Type:          "rower",
+		Time:          18000,
+		TimeFormatted: "30:00.0",
+		StrokeRate:    22,
+		WorkoutType:   "FixedTimeSplits",
+		Calories:      455,
+		Workout: concept2.Workout{
+			Splits: makePieces(6, 3000, 1235, 0, 76),
+		},
+	},
+	"distsplits": {
+		ID:            1011,
+		Date:          "2024-01-15 08:00:00",
+		Distance:      5000,
+		Type:          "rower",
+		Time:          12120,
+		TimeFormatted: "20:12.0",
+		StrokeRate:    22,
+		WorkoutType:   "FixedDistanceSplits",
+		Calories:      312,
+		Workout: concept2.Workout{
+			Splits: makePieces(5, 2424, 1000, 0, 62),
+		},
+	},
+	"intervals-rest": {
+		ID:            1012,
+		Date:          "2024-01-15 08:00:00",
+		Distance:      3000,
+		Type:          "rower",
+		Time:          6840,
+		TimeFormatted: "11:24.0",
+		StrokeRate:    28,
+		WorkoutType:   "VariableInterval",
+		Calories:      201,
+		Workout: concept2.Workout{
+			Intervals: makePieces(6, 1140, 500, 600, 33),
+		},
+	},
+}
+
+// makePieces builds n identical pieces (splits or intervals) with the given
+// time (tenths of a second), work distance (m), rest time (tenths) and
+// calories, so a fixture's totals match the sum of its pieces.
+func makePieces(n int, tenths int64, dist float64, rest int64, cal int) []concept2.Split {
+	pieces := make([]concept2.Split, n)
+	for i := range pieces {
+		pieces[i] = concept2.Split{
+			Time:       tenths,
+			Distance:   dist,
+			StrokeRate: 22,
+			RestTime:   rest,
+			Calories:   cal,
+		}
+	}
+	return pieces
 }
 
 func makeSplits(n int, hr bool) []concept2.Split {

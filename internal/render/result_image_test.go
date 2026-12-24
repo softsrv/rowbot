@@ -3,7 +3,10 @@ package render
 import (
 	"bytes"
 	"image/png"
+	"strings"
 	"testing"
+
+	"github.com/fogleman/gg"
 
 	"github.com/softsrv/rowbot/internal/concept2"
 )
@@ -264,5 +267,113 @@ func TestSportLabelAndColor(t *testing.T) {
 				t.Errorf("color = %#x, want %#x", color, tt.wantColor)
 			}
 		})
+	}
+}
+
+// statsResult has a value distinct per stat, and a piece total (2 x 1000 m
+// plus rest) that differs from result.Distance, so a swapped stat or a
+// sum-of-pieces Distance fails.
+func statsResult(workoutType string, distance float64) concept2.Result {
+	piece := concept2.Split{Time: 3000, Distance: 1000, RestTime: 600, Calories: 50}
+	return concept2.Result{
+		Distance:    distance,
+		Type:        "rower",
+		Time:        13477,
+		Calories:    320,
+		WorkoutType: workoutType,
+		Workout:     concept2.Workout{Intervals: []concept2.Split{piece, piece}},
+	}
+}
+
+func TestHeroStats(t *testing.T) {
+	got := heroStats(statsResult("VariableInterval", 5000))
+	want := []heroStat{
+		{"Distance", "5,000 m"},
+		{"Time", "22:27.7"},
+		{"Avg pace", "2:14.7"},
+		{"Avg watts", "143"},
+		{"Calories", "320"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d stats %v, want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("stat %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestHeroStatsDistanceIsResultDistance(t *testing.T) {
+	tests := []struct {
+		name   string
+		result concept2.Result
+		want   string
+	}{
+		{"just row, no pieces", justRowResult("rower"), "5,000 m"},
+		{"fixed time splits", statsResult("FixedTimeSplits", 7412), "7,412 m"},
+		{"fixed distance splits", statsResult("FixedDistanceSplits", 5000), "5,000 m"},
+		{"variable interval with rest", statsResult("VariableInterval", 3000), "3,000 m"},
+		{"fixed distance interval with rest", statsResult("FixedDistanceInterval", 21097), "21.1 km"},
+		{"under a kilometre", statsResult("JustRow", 950), "950 m"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stats := heroStats(tt.result)
+			if stats[0].label != "Distance" || stats[0].value != tt.want {
+				t.Errorf("first stat = %v, want Distance %q", stats[0], tt.want)
+			}
+		})
+	}
+}
+
+func TestHeaderSubtitleIsEmpty(t *testing.T) {
+	for _, wt := range []string{"JustRow", "FixedDistanceSplits", "FixedTimeSplits", "VariableInterval", "FixedDistanceInterval", ""} {
+		t.Run(wt, func(t *testing.T) {
+			if got := headerSubtitle(statsResult(wt, 5000)); got != "" {
+				t.Errorf("headerSubtitle(%q) = %q, want empty", wt, got)
+			}
+		})
+	}
+}
+
+// TestWorkoutTypeIsNotDrawn renders the same result under different
+// workout types: with no subtitle drawn, the images are byte-identical.
+func TestWorkoutTypeIsNotDrawn(t *testing.T) {
+	var first []byte
+	for _, wt := range []string{"", "JustRow", "FixedTimeSplits", "FixedDistanceSplits"} {
+		data, err := RenderResultPNG(statsResult(wt, 5000))
+		if err != nil {
+			t.Fatalf("RenderResultPNG(%q): %v", wt, err)
+		}
+		if first == nil {
+			first = data
+		} else if !bytes.Equal(first, data) {
+			t.Errorf("image for workout type %q differs from the one with no type: text is drawn beside the activity type", wt)
+		}
+	}
+}
+
+// TestHeroStatsFitTheirSlot measures the widest value and label the band
+// can show with the faces drawHeroStats uses, against one slot's width.
+func TestHeroStatsFitTheirSlot(t *testing.T) {
+	slot := float64(canvasWidth-2*marginX) / float64(len(heroStats(concept2.Result{})))
+	if slot < 117 || slot > 118 {
+		t.Fatalf("slot = %.1f, want about 117", slot)
+	}
+
+	dc := gg.NewContext(1, 1)
+	dc.SetFontFace(loadFace(fontMonoBold, heroValueSize))
+	for _, v := range []string{"100:00.0", "120:00.0", "9,999 m", "100.0 km", "21.1 km", "1000", "—"} {
+		if w, _ := dc.MeasureString(v); w >= slot {
+			t.Errorf("value %q is %.1fpx wide, slot is %.1fpx", v, w, slot)
+		}
+	}
+
+	dc.SetFontFace(loadFace(fontMonoBold, heroLabelSize))
+	for _, s := range heroStats(concept2.Result{}) {
+		if w := trackedWidth(dc, strings.ToUpper(s.label), heroLabelTracking); w >= slot {
+			t.Errorf("label %q is %.1fpx wide, slot is %.1fpx", s.label, w, slot)
+		}
 	}
 }
