@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"image/png"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -400,5 +401,91 @@ func TestHeroStatsFitTheirSlot(t *testing.T) {
 		if w := trackedWidth(dc, strings.ToUpper(s.label), heroLabelTracking); w >= slot {
 			t.Errorf("label %q is %.1fpx wide, slot is %.1fpx", s.label, w, slot)
 		}
+	}
+}
+
+// TestPreviewsRender renders each of the three mock-up previews the
+// cmd_dump harness writes, and checks what the coach will see on them.
+func TestPreviewsRender(t *testing.T) {
+	want := map[string]struct {
+		outPath, distance, time, timeFormatted string
+		calories                               int
+	}{
+		"timesplits":     {"tmp/mockup-time.png", "7,410 m", "30:00.0", "30:00.0", 456},
+		"distsplits":     {"tmp/mockup-distance.png", "5,000 m", "20:12.0", "20:12.0", 310},
+		"intervals-rest": {"tmp/mockup-intervals-rest.png", "3,000 m", "11:24.0", "17:24.0", 198},
+	}
+	previews := Previews()
+	if len(previews) != len(want) {
+		t.Fatalf("got %d previews, want %d", len(previews), len(want))
+	}
+	for _, p := range previews {
+		t.Run(p.Name, func(t *testing.T) {
+			w, ok := want[p.Name]
+			if !ok {
+				t.Fatalf("unexpected preview %q", p.Name)
+			}
+			if p.OutPath != w.outPath {
+				t.Errorf("OutPath = %q, want %q", p.OutPath, w.outPath)
+			}
+
+			// Headline totals equal the pieces' sums; rest never counts
+			// towards distance or work time.
+			r := p.Result
+			var dist float64
+			var work, rest int64
+			var cal int
+			for _, piece := range r.Workout.Pieces() {
+				dist += piece.Distance
+				work += piece.Time
+				rest += piece.RestTime
+				cal += piece.Calories
+			}
+			if len(r.Workout.Pieces()) == 0 {
+				t.Fatal("preview has no pieces")
+			}
+			if r.Distance != dist || r.Time != work || r.Calories != cal {
+				t.Errorf("totals = %.0f m, %d, %d cal; pieces sum to %.0f m, %d, %d cal",
+					r.Distance, r.Time, r.Calories, dist, work, cal)
+			}
+			if r.TimeFormatted != w.timeFormatted || formatDuration(work+rest) != w.timeFormatted {
+				t.Errorf("TimeFormatted = %q, want %q (work plus rest)", r.TimeFormatted, w.timeFormatted)
+			}
+
+			labels := []string{"Distance", "Time", "Avg pace", "Avg watts", "Calories"}
+			stats := heroStats(r)
+			if len(stats) != len(labels) {
+				t.Fatalf("got %d stats %v, want %d", len(stats), stats, len(labels))
+			}
+			for i, l := range labels {
+				if stats[i].label != l {
+					t.Errorf("stat %d label = %q, want %q", i, stats[i].label, l)
+				}
+			}
+			if stats[0].value != w.distance || stats[0].value != formatDistance(dist) {
+				t.Errorf("Distance = %q, want %q", stats[0].value, w.distance)
+			}
+			if stats[1].value != w.time {
+				t.Errorf("Time = %q, want %q", stats[1].value, w.time)
+			}
+			if stats[4].value != strconv.Itoa(w.calories) {
+				t.Errorf("Calories = %q, want %d", stats[4].value, w.calories)
+			}
+			if got := headerSubtitle(r); got != "" {
+				t.Errorf("headerSubtitle = %q, want empty", got)
+			}
+
+			data, err := RenderResultPNG(r)
+			if err != nil {
+				t.Fatalf("RenderResultPNG: %v", err)
+			}
+			img, err := png.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("png.Decode: %v", err)
+			}
+			if got := img.Bounds().Dx(); got != canvasWidth {
+				t.Errorf("width = %d, want %d", got, canvasWidth)
+			}
+		})
 	}
 }
